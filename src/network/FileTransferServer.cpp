@@ -117,13 +117,32 @@ uint64_t parseOffset(const String& text, bool* ok) {
 // this short enough that a dead peer unblocks the UI (Back) within seconds.
 constexpr uint32_t kUploadSocketTimeoutMs = 20000;
 constexpr uint64_t kMaxPreallocateBytes = 2ull * 1024 * 1024;
+// Commit the directory entry often enough that a power loss leaves a file
+// the next attempt can stat and resume, instead of a torn long name.
+constexpr uint64_t kSyncStride = 256ull * 1024;
 constexpr size_t kMaxListEntries = 256;
 // Short enough that a blocking SPI write yields back to the Wi-Fi task.
 constexpr size_t kSdWriteSlice = 4096;
+// SdFat reports a failed sector write as 0 bytes for the whole slice. One
+// retry is not enough while the radio is servicing a burst.
+constexpr int kWriteAttempts = 5;
 
 void pumpNetwork() {
   feedLoopWDT();
   yield();
+}
+
+// Milestone and error lines only. isUsbConnected() is I2C on the X3.
+struct RadioSnap {
+  int status;
+  int rssi;
+  int usb;
+  unsigned heap;
+};
+
+RadioSnap radioSnap() {
+  return RadioSnap{static_cast<int>(WiFi.status()), WiFi.RSSI(), gpio.isUsbConnected() ? 1 : 0,
+                   static_cast<unsigned>(ESP.getFreeHeap())};
 }
 
 // NetworkClient::write() retries internally, then returns a short count.
@@ -272,15 +291,17 @@ bool FileTransferServer::begin() {
 
   mdnsHostname = gpio.shortName();
   mdnsStarted = MDNS.begin(mdnsHostname.c_str());
+  const RadioSnap radio = radioSnap();
   if (mdnsStarted) {
     MDNS.addService("http", "tcp", 80);
-    LOG_INF("XFER", "Server started on port 80, mdns=%s.local freeHeap=%u maxAlloc=%u", mdnsHostname.c_str(),
-            static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(ESP.getMaxAllocHeap()));
+    LOG_INF("XFER", "Server started on port 80, mdns=%s.local freeHeap=%u maxAlloc=%u wifi=%d rssi=%d usb=%d",
+            mdnsHostname.c_str(), radio.heap, static_cast<unsigned>(ESP.getMaxAllocHeap()), radio.status, radio.rssi,
+            radio.usb);
   } else {
     LOG_ERR("XFER", "mDNS failed to start");
     mdnsHostname.clear();
-    LOG_INF("XFER", "Server started on port 80, freeHeap=%u maxAlloc=%u",
-            static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(ESP.getMaxAllocHeap()));
+    LOG_INF("XFER", "Server started on port 80, freeHeap=%u maxAlloc=%u wifi=%d rssi=%d usb=%d", radio.heap,
+            static_cast<unsigned>(ESP.getMaxAllocHeap()), radio.status, radio.rssi, radio.usb);
   }
   return true;
 }
@@ -461,7 +482,9 @@ void FileTransferServer::handleDownload() const {
       break;
     }
     if (!writeAll(server->client(), buffer.get(), static_cast<size_t>(n))) {
-      LOG_ERR("XFER", "Download stalled: %s", path.c_str());
+      const RadioSnap radio = radioSnap();
+      LOG_ERR("XFER", "Download stalled: %s wifi=%d rssi=%d usb=%d heap=%u", path.c_str(), radio.status, radio.rssi,
+              radio.usb, radio.heap);
       break;
     }
   }
@@ -474,13 +497,32 @@ void FileTransferServer::writeUploadBytes(const uint8_t* data, size_t len) {
   size_t off = 0;
   while (off < len) {
     const size_t n = std::min(kSdWriteSlice, len - off);
-    const size_t written = upload.file.write(data + off, n);
-    upload.committed += written;
-    pumpNetwork();
-    if (written != n) {
-      LOG_ERR("XFER", "Short upload write (%u of %u)", static_cast<unsigned>(written), static_cast<unsigned>(n));
+    const uint64_t before = upload.committed;
+    bool wrote = false;
+    for (int attempt = 0; attempt < kWriteAttempts; ++attempt) {
+      if (attempt > 0) {
+        pumpNetwork();
+        delay(10);
+        // A failed write can leave the cursor past `before` and still return 0.
+        if (!upload.file.seek64(before)) {
+          break;
+        }
+      }
+      if (upload.file.write(data + off, n) == n) {
+        wrote = true;
+        break;
+      }
+    }
+    if (!wrote) {
+      LOG_ERR("XFER", "Short upload write (0 of %u)", static_cast<unsigned>(n));
       upload.success = false;
       return;
+    }
+    upload.committed += n;
+    pumpNetwork();
+    if (before / kSyncStride != upload.committed / kSyncStride) {
+      upload.file.flush();
+      pumpNetwork();
     }
     off += n;
   }
@@ -608,6 +650,9 @@ void FileTransferServer::handleUploadStart() {
     upload.success = true;
 
     const int contentLength = server->clientContentLength();
+    const RadioSnap radio = radioSnap();
+    LOG_INF("XFER", "Upload %s len=%d off=0 wifi=%d rssi=%d usb=%d heap=%u", upload.destPath.c_str(), contentLength,
+            radio.status, radio.rssi, radio.usb, radio.heap);
     // Full-file preAllocate of a large book can stall SPI long enough to trip
     // the task WDT and leave the card mid-FAT-update (needs a power cycle).
     if (contentLength > 0 && static_cast<uint64_t>(contentLength) <= kMaxPreallocateBytes) {
@@ -651,7 +696,10 @@ void FileTransferServer::handleUploadStart() {
   }
   upload.committed = offset;
   upload.success = true;
-  LOG_INF("XFER", "Resume %s at %llu", upload.destPath.c_str(), static_cast<unsigned long long>(offset));
+  const RadioSnap radio = radioSnap();
+  LOG_INF("XFER", "Resume %s at %llu len=%d wifi=%d rssi=%d usb=%d heap=%u", upload.destPath.c_str(),
+          static_cast<unsigned long long>(offset), server->clientContentLength(), radio.status, radio.rssi, radio.usb,
+          radio.heap);
   pumpNetwork();
 }
 
@@ -688,15 +736,19 @@ void FileTransferServer::handleUploadEnd(size_t totalBytes) {
     LOG_ERR("XFER", "Upload offset mismatch for %s (have %llu)", upload.destPath.c_str(),
             static_cast<unsigned long long>(upload.conflictSize));
   } else if (!upload.rejected) {
-    LOG_ERR("XFER", "Upload failed: %s", upload.destPath.c_str());
+    const RadioSnap radio = radioSnap();
+    LOG_ERR("XFER", "Upload failed: %s wifi=%d rssi=%d usb=%d heap=%u", upload.destPath.c_str(), radio.status,
+            radio.rssi, radio.usb, radio.heap);
   }
   pumpNetwork();
 }
 
 void FileTransferServer::handleUploadAbort() {
   closeUploadFile(false);
-  LOG_ERR("XFER", "Upload aborted: %s at %llu", upload.destPath.c_str(),
-          static_cast<unsigned long long>(upload.committed));
+  const RadioSnap radio = radioSnap();
+  LOG_ERR("XFER", "Upload aborted: %s at %llu len=%d wifi=%d rssi=%d usb=%d heap=%u", upload.destPath.c_str(),
+          static_cast<unsigned long long>(upload.committed), server->clientContentLength(), radio.status, radio.rssi,
+          radio.usb, radio.heap);
   // Keep destPath / partialPath. The browser retries against the bytes on
   // the card; stop() deletes the partial if the screen is left instead.
 }

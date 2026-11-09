@@ -60,6 +60,9 @@ void HalGPIO::begin() {
   if (BoardConfig::ACTIVE.displayController == BoardConfig::DisplayController::UC8279) {
     BoardConfig::selectDevice(BoardConfig::Board::XteinkX3Uc8279);
   }
+  // Shared with the panel, and Wi-Fi runs on this core. 40 MHz writes come
+  // back as 0 bytes while a transfer is in progress.
+  BoardConfig::ACTIVE.sd.spiHz = 20000000;
   // C3 display bus. X4 Classic pins come from the board profile inside
   // display.begin(); claiming these GPIOs would steal its buttons and reset.
   SPI.begin(EPD_SCLK, SPI_MISO, EPD_MOSI, EPD_CS);

@@ -9,6 +9,7 @@
 #include <Logging.h>
 
 #include "core/ScreenManager.h"
+#include "core/SdLog.h"
 #include "core/Settings.h"
 
 extern Gfx gfx;
@@ -61,6 +62,7 @@ void paintReaderCornerDots(const bool gyroOff, const bool powerOff) {
 void enterDeepSleep(HalGPIO& gpio) {
   // Sleep prep (panel refresh, GPIO13 latch) must not run at the 10 MHz idle clock.
   HalPowerManager::Lock powerLock;
+  sdlog::flush();
   if (screenManager.isReader()) {
     paintReaderCornerDots(tiltLock, true);
   } else {

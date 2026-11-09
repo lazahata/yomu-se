@@ -41,7 +41,7 @@ static HardwareSerial& logSerial = Serial;
 
 void logPrintf(const char* level, const char* origin, const char* format, ...);
 
-// Optional extra sink (SD card, etc.). `urgent` is true for ERR and INF.
+// Optional extra sink (SD card, etc.). `urgent` means flush now (ERR).
 using LogSinkFn = void (*)(const char* line, bool urgent);
 void setLogSink(LogSinkFn fn);
 

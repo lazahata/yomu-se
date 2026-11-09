@@ -24,7 +24,7 @@ freeink-sdk/          display and board support
 ```
 
 Settings and per-book progress live in `/.yomu` on the SD card. A card that still has `/.crossxtch` is renamed to `/.yomu` on boot.
-Boot and runtime logs go to the Serial console only (no SD log file).
+INF and ERR logs are appended to `/.yomu/log.txt` (rolled to `/.yomu/log.1.txt` past 64 KB). DBG stays on the Serial console. Timing lines are not written to the card. On a unit with no serial console, pull the card and read that file.
 
 Firmware update from SD (same idea as CrossPoint):
 

@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <BoardConfig.h>
+#include <driver/gpio.h>
 #include <Gfx.h>
 #include <HalClock.h>
 #include <HalDisplay.h>
@@ -14,9 +15,10 @@
 #include <Xtch.h>
 #include <builtinFonts/all.h>
 
-#include "core/ScreenManager.h"
 #include "core/MappedInput.h"
 #include "core/Power.h"
+#include "core/ScreenManager.h"
+#include "core/SdLog.h"
 #include "core/Settings.h"
 #include "core/UiText.h"
 #include "core/fontIds.h"
@@ -48,6 +50,30 @@ static const char* wakeupName(HalGPIO::WakeupReason reason) {
     default:
       return "other";
   }
+}
+
+static void logBoot(HalGPIO::WakeupReason wakeupReason) {
+  LOG_INF("MAIN", "yomu " YOMU_VERSION " board=%s gpio=%s wake=%s rst=%d bat=%u%% panic=%d usb=%d",
+          BoardConfig::ACTIVE.name, gpio.shortName(), wakeupName(wakeupReason), static_cast<int>(esp_reset_reason()),
+          static_cast<unsigned>(powerManager.getBatteryPercentage()), HalSystem::isRebootFromPanic() ? 1 : 0,
+          gpio.isUsbConnected() ? 1 : 0);
+}
+
+// GPIO13 powers the X3 SD rail and latches the battery. A plain output drops
+// if the rail sags during a long write, which cuts power and comes back as a
+// power-on reset. The pad hold keeps the level; sleep releases it first.
+static void holdX3PowerRail() {
+#if FREEINK_DEVICE_X3
+  const int8_t pin = BoardConfig::ACTIVE.sd.powerEnable;
+  if (pin < 0) {
+    return;
+  }
+  const gpio_num_t rail = static_cast<gpio_num_t>(pin);
+  gpio_hold_dis(rail);
+  gpio_set_direction(rail, GPIO_MODE_OUTPUT);
+  gpio_set_level(rail, 1);
+  gpio_hold_en(rail);
+#endif
 }
 
 // A card from the previous directory name still opens.
@@ -92,18 +118,21 @@ void setup() {
   halClock.begin();
 
   const auto wakeupReason = gpio.getWakeupReason();
-  LOG_INF("MAIN", "yomu " YOMU_VERSION " board=%s gpio=%s wake=%s bat=%u%% panic=%d",
-          BoardConfig::ACTIVE.name, gpio.shortName(), wakeupName(wakeupReason),
-          static_cast<unsigned>(powerManager.getBatteryPercentage()), HalSystem::isRebootFromPanic() ? 1 : 0);
 
   if (!Storage.begin()) {
+    logBoot(wakeupReason);
     LOG_ERR("MAIN", "SD init failed");
     setupDisplayAndFonts();
     screenManager.showMessage(uiText::sdCardError);
     return;
   }
-  LOG_INF("MAIN", "SD ready");
+  holdX3PowerRail();
+  // Rename a legacy card before the log sink creates /.yomu.
   migrateDataDir();
+  sdlog::begin();
+  logBoot(wakeupReason);
+  LOG_INF("MAIN", "SD ready");
+  sdlog::flush();
 
   HalSystem::checkPanic();
   settings.load();
@@ -116,6 +145,7 @@ void setup() {
     case HalGPIO::WakeupReason::PowerButton:
       if (!gpio.verifyPowerButtonWakeup(800, true)) {
         LOG_INF("MAIN", "Power press too short, sleeping");
+        sdlog::flush();
         powerManager.startDeepSleep(gpio);
       } else {
         LOG_INF("MAIN", "Power wake, waiting for button release");
@@ -142,6 +172,7 @@ void setup() {
         break;
       }
       LOG_INF("MAIN", "USB-power wake, sleeping");
+      sdlog::flush();
       powerManager.startDeepSleep(gpio);
       break;
     default:
@@ -188,5 +219,6 @@ void loop() {
   const bool tiltOn = settings.tiltPageTurn != 0 && !power::tiltLocked();
   halTiltSensor.update(tiltOn, screenManager.isReader());
   screenManager.loop();
+  sdlog::poll();
   power::idleDelay();
 }
