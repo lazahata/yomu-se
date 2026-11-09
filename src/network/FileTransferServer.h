@@ -30,11 +30,14 @@ class FileTransferServer {
   std::string mdnsHostname;
 
   // One upload at a time. The body is staged at `dest + ".part"` and renamed
-  // over the destination only when the request body finishes, so a dropped
-  // connection leaves any previous file intact and a retry can append from
-  // the partial (X-File-Offset). HTTP_RAW_BUFLEN chunks are coalesced into a
-  // 16 KB buffer, then written in 4 KB slices so the Wi-Fi task runs between
-  // SPI bursts on the single-core C3.
+  // over the destination only after a read-back of the card matches the bytes
+  // just written and, when the page sends it, the whole-file CRC-32. A dropped
+  // connection leaves any previous file intact and a retry can append from the
+  // partial (X-File-Offset). Resume length is validLength, not the allocated
+  // size: preAllocate used to make a half-written file look complete, and the
+  // next attempt published it with HTTP 200. HTTP_RAW_BUFLEN chunks are
+  // coalesced into a 16 KB buffer, then written in 4 KB slices so the Wi-Fi
+  // task runs between SPI bursts on the single-core C3.
   struct UploadState {
     HalFile file;
     std::string destPath;
@@ -43,12 +46,21 @@ class FileTransferServer {
     bool success = false;
     bool rejected = false;
     bool conflict = false;
+    bool verifyFailed = false;
     uint64_t conflictSize = 0;
     uint64_t offset = 0;
-    // Bytes of `partialPath` that match the client's file. Preallocate can
-    // make the directory size larger than this until we trim on close.
+    // Bytes of `partialPath` that match what this device accepted.
     uint64_t committed = 0;
-    uint64_t preallocatedSize = 0;
+    // Body length of this request, set before publish. committed must land on
+    // offset + bodyBytes.
+    uint64_t bodyBytes = 0;
+    bool hasExpectSize = false;
+    uint64_t expectSize = 0;
+    bool hasExpectCrc = false;
+    uint32_t expectCrc = 0;
+    // Running CRC-32 residue (init 0xFFFFFFFF, not yet final-xored) of the
+    // bytes accepted from this request.
+    uint32_t streamCrc = 0xFFFFFFFFu;
     static constexpr size_t kWriteBufferSize = 16384;
     std::unique_ptr<uint8_t[]> writeBuffer;
     size_t writeBufferPos = 0;
@@ -85,8 +97,11 @@ class FileTransferServer {
   void sendUploadResponse() const;
   void writeUploadBytes(const uint8_t* data, size_t len);
   void flushWriteBuffer();
-  // Flush, trim a preallocated tail, and close. `publish` renames `.part`
-  // onto the destination. The partial is kept when `publish` is false.
+  // Sync, then CRC the bytes on the card. False means do not publish.
+  bool verifyStoredUpload();
+  // Flush, trim a torn tail, and close. `publish` renames `.part` onto the
+  // destination only after verifyStoredUpload. The partial is kept when
+  // `publish` is false. A failed verify deletes it.
   void closeUploadFile(bool publish);
   bool publishPartial();
   // Drop the in-memory upload. The `.part` file on the card is left as-is.

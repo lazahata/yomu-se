@@ -81,6 +81,11 @@ class HalFile : public Print {
   size_t size();
   size_t fileSize();
   uint64_t fileSize64();
+  // Bytes that contain written data. On exFAT this is validLength, which stays
+  // below fileSize while a preallocated tail exists. On FAT it is fileSize.
+  uint64_t validLength() const;
+  // Writes dirty data and the directory entry. flush() drops this result.
+  bool sync();
   bool seek(size_t pos);
   bool seek64(uint64_t pos);
   // Walks the FAT once; if the file is one extent, later seekSet is O(1) in both directions.

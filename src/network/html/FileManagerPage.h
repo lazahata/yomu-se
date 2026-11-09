@@ -406,7 +406,38 @@ function load() {
   attemptFetch(0);
 }
 
-function upload(file, attempt, knownSize) {
+let crcTable = null;
+function crc32Table() {
+  if (crcTable) return crcTable;
+  crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  return crcTable;
+}
+function crc32Update(crc, bytes) {
+  const table = crc32Table();
+  for (let i = 0; i < bytes.length; i++) crc = (table[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8)) >>> 0;
+  return crc;
+}
+function crc32File(file) {
+  const finish = (crc) => (crc ^ 0xFFFFFFFF) >>> 0;
+  if (!file.stream) {
+    return file.arrayBuffer().then(buf => finish(crc32Update(0xFFFFFFFF, new Uint8Array(buf))));
+  }
+  const reader = file.stream().getReader();
+  let crc = 0xFFFFFFFF;
+  const pump = () => reader.read().then(chunk => {
+    if (chunk.done) return finish(crc);
+    crc = crc32Update(crc, chunk.value);
+    return pump();
+  });
+  return pump();
+}
+
+function upload(file, attempt, knownSize, fileCrc) {
   if (!file) return;
   if (file.name.length > 250) {
     status("Filename too long (max 250 characters)", "bad");
@@ -426,7 +457,8 @@ function upload(file, attempt, knownSize) {
   cancelBtn.style.display = "inline-flex";
   dropZone.classList.add("busy");
   dropZone.querySelector(".drop-title").textContent = file.name;
-  dropZone.querySelector(".drop-sub").textContent = attempt ? "resuming" : "sending to device";
+  dropZone.querySelector(".drop-sub").textContent =
+    typeof fileCrc !== "number" ? "checking file" : (attempt ? "resuming" : "sending to device");
 
   const failUpload = (message) => {
     if (generation !== uploadGeneration) return;
@@ -434,19 +466,21 @@ function upload(file, attempt, knownSize) {
     status(message || "Upload failed — wait a moment and try again", "bad");
   };
 
-  const scheduleRetry = (nextSize) => {
+  let checksum = typeof fileCrc === "number" ? fileCrc : 0;
+
+  const scheduleRetry = (nextSize, message) => {
     if (generation !== uploadGeneration) return;
     activeUpload = null;
     if ((attempt || 0) + 1 >= MAX_UPLOAD_ATTEMPTS) {
       failUpload("Upload failed — wait a moment and try again");
       return;
     }
-    status("Connection dropped, resuming…");
+    status(message || "Connection dropped, resuming…");
     const wait = Math.min(8000, 1000 * Math.pow(2, attempt || 0));
     retryTimer = setTimeout(() => {
       retryTimer = null;
       uploadLocked = false;
-      upload(file, (attempt || 0) + 1, nextSize);
+      upload(file, (attempt || 0) + 1, nextSize, checksum);
     }, wait);
   };
 
@@ -499,6 +533,10 @@ function upload(file, attempt, knownSize) {
         scheduleRetry(m ? Number(m[1]) : 0);
         return;
       }
+      if (xhr.status >= 500 && (xhr.responseText || "").indexOf("verify") === 0) {
+        scheduleRetry(0, "Check failed, sending again…");
+        return;
+      }
       if (xhr.status >= 400 && xhr.status < 500) {
         failUpload(xhr.responseText || "Upload rejected");
         return;
@@ -518,24 +556,39 @@ function upload(file, attempt, knownSize) {
     xhr.setRequestHeader("X-File-Path", encodeURIComponent(dir));
     xhr.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
     xhr.setRequestHeader("X-File-Offset", String(offset));
+    xhr.setRequestHeader("X-File-Size", String(file.size));
+    xhr.setRequestHeader("X-File-Crc32", String(checksum));
     xhr.send(offset ? file.slice(offset) : file);
   };
 
-  if (!attempt) {
-    sendAt(0);
+  const startSend = (crc) => {
+    if (generation !== uploadGeneration) return;
+    checksum = crc;
+    dropZone.querySelector(".drop-sub").textContent =
+      !attempt ? "sending to device" : (knownSize === 0 ? "sending again" : "resuming");
+    if (!attempt) {
+      sendAt(0);
+      return;
+    }
+    if (typeof knownSize === "number") {
+      sendAt(knownSize);
+      return;
+    }
+    fetch("/api/partial?path=" + encodeURIComponent(dest), {cache: "no-store"})
+      .then(r => {
+        if (!r.ok) throw new Error("partial");
+        return r.json();
+      })
+      .then(j => sendAt(j && typeof j.size === "number" ? j.size : 0))
+      .catch(() => scheduleRetry());
+  };
+
+  if (typeof fileCrc !== "number") {
+    status("Checking file…");
+    crc32File(file).then(startSend).catch(() => failUpload("Could not read file"));
     return;
   }
-  if (typeof knownSize === "number") {
-    sendAt(knownSize);
-    return;
-  }
-  fetch("/api/partial?path=" + encodeURIComponent(dest), {cache: "no-store"})
-    .then(r => {
-      if (!r.ok) throw new Error("partial");
-      return r.json();
-    })
-    .then(j => sendAt(j && typeof j.size === "number" ? j.size : 0))
-    .catch(() => scheduleRetry());
+  startSend(fileCrc);
 }
 
 function cancelUpload() {
