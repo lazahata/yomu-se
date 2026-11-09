@@ -29,12 +29,25 @@ class FileTransferServer {
   bool mdnsStarted = false;
   std::string mdnsHostname;
 
-  // One upload at a time. HTTP_RAW_BUFLEN (4 KB) is coalesced into a 16 KB
-  // SD write so we issue fewer SPI transactions per book.
+  // One upload at a time. The body is staged at `dest + ".part"` and renamed
+  // over the destination only when the request body finishes, so a dropped
+  // connection leaves any previous file intact and a retry can append from
+  // the partial (X-File-Offset). HTTP_RAW_BUFLEN chunks are coalesced into a
+  // 16 KB buffer, then written in 4 KB slices so the Wi-Fi task runs between
+  // SPI bursts on the single-core C3.
   struct UploadState {
     HalFile file;
     std::string destPath;
+    std::string partialPath;
+    std::string rejectReason;
     bool success = false;
+    bool rejected = false;
+    bool conflict = false;
+    uint64_t conflictSize = 0;
+    uint64_t offset = 0;
+    // Bytes of `partialPath` that match the client's file. Preallocate can
+    // make the directory size larger than this until we trim on close.
+    uint64_t committed = 0;
     uint64_t preallocatedSize = 0;
     static constexpr size_t kWriteBufferSize = 16384;
     std::unique_ptr<uint8_t[]> writeBuffer;
@@ -45,6 +58,7 @@ class FileTransferServer {
   void handleStatus() const;
   void handleTimezone();
   void handleFileList() const;
+  void handlePartial() const;
   void handleDownload() const;
   void handleMkdir() const;
   void handleRename() const;
@@ -54,9 +68,10 @@ class FileTransferServer {
 
   // Raw (non-multipart) upload: registered via a custom RequestHandler so
   // WebServer bulk-reads the body straight into our buffer instead of
-  // parsing it byte-by-byte through multipart boundary matching. Path and
-  // filename travel as request headers (X-File-Path/X-File-Name) since the
-  // query string isn't parsed for raw-body requests. See RawUploadHandler.
+  // parsing it byte-by-byte through multipart boundary matching. Path,
+  // filename, and resume offset travel as request headers (X-File-Path /
+  // X-File-Name / X-File-Offset) since the query string isn't parsed for
+  // raw-body requests. See RawUploadHandler.
   //
   // Non-owning: WebServer::addHandler() takes ownership and deletes every
   // registered handler in ~WebServer(), so this must NOT also be deleted
@@ -70,6 +85,10 @@ class FileTransferServer {
   void sendUploadResponse() const;
   void writeUploadBytes(const uint8_t* data, size_t len);
   void flushWriteBuffer();
-  // Close the in-flight file. If `removePartial`, delete the incomplete dest.
-  void resetUpload(bool removePartial);
+  // Flush, trim a preallocated tail, and close. `publish` renames `.part`
+  // onto the destination. The partial is kept when `publish` is false.
+  void closeUploadFile(bool publish);
+  bool publishPartial();
+  // Drop the in-memory upload. The `.part` file on the card is left as-is.
+  void resetUpload();
 };

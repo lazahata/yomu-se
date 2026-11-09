@@ -252,6 +252,10 @@ footer {
 let path = "/";
 let activeUpload = null;
 let retryTimer = null;
+let uploadLocked = false;
+let uploadGeneration = 0;
+let listGeneration = 0;
+const MAX_UPLOAD_ATTEMPTS = 5;
 const ICO_DIR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 012-2h5l2 2h7a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>';
 const ICO_FILE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z"/><path d="M14 3v5h5"/></svg>';
 
@@ -261,9 +265,11 @@ function status(msg, kind) {
   el.className = kind || "";
 }
 
-function uploadBusy() { return activeUpload || retryTimer; }
+function uploadBusy() { return activeUpload || retryTimer || uploadLocked; }
 
 function resetUploadUi() {
+  uploadGeneration++;
+  uploadLocked = false;
   activeUpload = null;
   if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
   const dropZone = document.getElementById("dropZone");
@@ -334,129 +340,202 @@ function actionBtn(label, onClick, extra) {
 }
 
 function load() {
+  const generation = ++listGeneration;
   renderCrumbs();
-  fetch("/api/files?path=" + encodeURIComponent(path))
-    .then(r => r.json())
-    .then(items => {
-      const list = document.getElementById("list");
-      list.innerHTML = "";
-      if (!items.length) {
-        const empty = document.createElement("div");
-        empty.className = "empty";
-        empty.textContent = "This folder is empty";
-        list.appendChild(empty);
-        return;
-      }
-      items.forEach(item => {
-        const row = document.createElement("div");
-        row.className = "row" + (item.isDirectory ? " dir" : "");
-        const icon = document.createElement("div");
-        icon.className = "icon";
-        icon.innerHTML = item.isDirectory ? ICO_DIR : ICO_FILE;
-        const meta = document.createElement("div");
-        meta.className = "meta";
-        const name = document.createElement("div");
-        name.className = "name";
-        name.textContent = item.name;
-        const sub = document.createElement("div");
-        sub.className = "sub";
-        sub.textContent = item.isDirectory ? "folder" : formatSize(item.size);
-        meta.appendChild(name);
-        meta.appendChild(sub);
-        const actions = document.createElement("div");
-        actions.className = "actions";
-        const full = (path === "/" ? "" : path) + "/" + item.name;
-        if (item.isDirectory) {
-          name.onclick = () => { path = full; load(); };
-        } else {
-          const dl = document.createElement("a");
-          dl.className = "btn";
-          dl.href = "/download?path=" + encodeURIComponent(full);
-          dl.textContent = "Get";
-          actions.appendChild(dl);
+  const attemptFetch = (attempt) => {
+    fetch("/api/files?path=" + encodeURIComponent(path), {cache: "no-store"})
+      .then(r => r.json())
+      .then(items => {
+        if (generation !== listGeneration) return;
+        if (!Array.isArray(items)) throw new Error("bad file list");
+        const list = document.getElementById("list");
+        list.innerHTML = "";
+        if (!items.length) {
+          const empty = document.createElement("div");
+          empty.className = "empty";
+          empty.textContent = "This folder is empty";
+          list.appendChild(empty);
+          return;
         }
-        actions.appendChild(actionBtn("Rename", () => rename(full, item.name)));
-        actions.appendChild(actionBtn("Move", () => move_(full)));
-        actions.appendChild(actionBtn("Delete", () => del_(full), "danger"));
-        row.appendChild(icon);
-        row.appendChild(meta);
-        row.appendChild(actions);
-        list.appendChild(row);
+        items.forEach(item => {
+          const row = document.createElement("div");
+          row.className = "row" + (item.isDirectory ? " dir" : "");
+          const icon = document.createElement("div");
+          icon.className = "icon";
+          icon.innerHTML = item.isDirectory ? ICO_DIR : ICO_FILE;
+          const meta = document.createElement("div");
+          meta.className = "meta";
+          const name = document.createElement("div");
+          name.className = "name";
+          name.textContent = item.name;
+          const sub = document.createElement("div");
+          sub.className = "sub";
+          sub.textContent = item.isDirectory ? "folder" : formatSize(item.size);
+          meta.appendChild(name);
+          meta.appendChild(sub);
+          const actions = document.createElement("div");
+          actions.className = "actions";
+          const full = (path === "/" ? "" : path) + "/" + item.name;
+          if (item.isDirectory) {
+            name.onclick = () => { path = full; load(); };
+          } else {
+            const dl = document.createElement("a");
+            dl.className = "btn";
+            dl.href = "/download?path=" + encodeURIComponent(full);
+            dl.textContent = "Get";
+            actions.appendChild(dl);
+          }
+          actions.appendChild(actionBtn("Rename", () => rename(full, item.name)));
+          actions.appendChild(actionBtn("Move", () => move_(full)));
+          actions.appendChild(actionBtn("Delete", () => del_(full), "danger"));
+          row.appendChild(icon);
+          row.appendChild(meta);
+          row.appendChild(actions);
+          list.appendChild(row);
+        });
+      })
+      .catch(e => {
+        if (generation !== listGeneration) return;
+        if (attempt < 2) {
+          setTimeout(() => attemptFetch(attempt + 1), 400 * (attempt + 1));
+          return;
+        }
+        status("Error: " + e, "bad");
       });
-    })
-    .catch(e => status("Error: " + e, "bad"));
+  };
+  attemptFetch(0);
 }
 
-function upload(file, attempt) {
+function upload(file, attempt, knownSize) {
   if (!file) return;
-  if (file.name.length > 255) {
-    status("Filename too long (max 255 characters)", "bad");
+  if (file.name.length > 250) {
+    status("Filename too long (max 250 characters)", "bad");
     return;
   }
   if (uploadBusy()) { status("Upload already in progress", "bad"); return; }
 
+  const generation = ++uploadGeneration;
+  uploadLocked = true;
+  const dir = path;
+  const dest = (dir === "/" ? "" : dir) + "/" + file.name;
   const wrap = document.getElementById("uploadProgress");
   const bar = document.getElementById("uploadBar");
   const cancelBtn = document.getElementById("cancelUpload");
   const dropZone = document.getElementById("dropZone");
   wrap.style.display = "block";
-  bar.style.width = "0%";
   cancelBtn.style.display = "inline-flex";
   dropZone.classList.add("busy");
   dropZone.querySelector(".drop-title").textContent = file.name;
-  dropZone.querySelector(".drop-sub").textContent = attempt ? "retrying" : "sending to device";
+  dropZone.querySelector(".drop-sub").textContent = attempt ? "resuming" : "sending to device";
 
-  let lastTime = performance.now();
-  let lastLoaded = 0;
-  let speed = 0;
-
-  const xhr = new XMLHttpRequest();
-  activeUpload = xhr;
-  xhr.timeout = 10 * 60 * 1000;
-  xhr.upload.onprogress = (e) => {
-    const now = performance.now();
-    const dt = (now - lastTime) / 1000;
-    if (dt > 0.2) {
-      const instantSpeed = (e.loaded - lastLoaded) / dt;
-      speed = speed ? speed * 0.7 + instantSpeed * 0.3 : instantSpeed;
-      lastTime = now;
-      lastLoaded = e.loaded;
-    }
-    if (e.lengthComputable) {
-      const pct = Math.round((e.loaded / e.total) * 100);
-      bar.style.width = pct + "%";
-      status("Uploading " + pct + "%  ·  " + formatSize(e.loaded) + " / " + formatSize(e.total) +
-             "  ·  " + formatSize(speed) + "/s");
-    } else {
-      status("Uploading  ·  " + formatSize(e.loaded) + "  ·  " + formatSize(speed) + "/s");
-    }
-  };
-  xhr.onload = () => {
-    const ok = xhr.status >= 200 && xhr.status < 300;
+  const failUpload = (message) => {
+    if (generation !== uploadGeneration) return;
     resetUploadUi();
-    status(xhr.responseText, ok ? "ok" : "bad");
-    load();
+    status(message || "Upload failed — wait a moment and try again", "bad");
   };
-  xhr.onerror = () => {
+
+  const scheduleRetry = (nextSize) => {
+    if (generation !== uploadGeneration) return;
     activeUpload = null;
-    if (!attempt) {
-      status("Connection dropped, retrying…");
-      retryTimer = setTimeout(() => { retryTimer = null; upload(file, 1); }, 2000);
+    if ((attempt || 0) + 1 >= MAX_UPLOAD_ATTEMPTS) {
+      failUpload("Upload failed — wait a moment and try again");
       return;
     }
-    resetUploadUi();
-    status("Upload failed — wait a moment and try again", "bad");
+    status("Connection dropped, resuming…");
+    const wait = Math.min(8000, 1000 * Math.pow(2, attempt || 0));
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      uploadLocked = false;
+      upload(file, (attempt || 0) + 1, nextSize);
+    }, wait);
   };
-  xhr.ontimeout = () => {
-    resetUploadUi();
-    status("Upload timed out — check the device and retry", "bad");
+
+  const sendAt = (offset) => {
+    if (generation !== uploadGeneration) return;
+    if (offset > file.size) offset = 0;
+    let lastTime = performance.now();
+    let lastLoaded = offset;
+    let speed = 0;
+    if (offset > 0 && file.size) {
+      const pct = Math.round((offset / file.size) * 100);
+      bar.style.width = pct + "%";
+      status("Resuming at " + pct + "%");
+    } else {
+      bar.style.width = "0%";
+    }
+
+    const xhr = new XMLHttpRequest();
+    activeUpload = xhr;
+    xhr.timeout = 10 * 60 * 1000;
+    xhr.upload.onprogress = (e) => {
+      const now = performance.now();
+      const dt = (now - lastTime) / 1000;
+      const loaded = offset + e.loaded;
+      if (dt > 0.2) {
+        const instantSpeed = (loaded - lastLoaded) / dt;
+        speed = speed ? speed * 0.7 + instantSpeed * 0.3 : instantSpeed;
+        lastTime = now;
+        lastLoaded = loaded;
+      }
+      if (file.size) {
+        const pct = Math.min(100, Math.round((loaded / file.size) * 100));
+        bar.style.width = pct + "%";
+        status("Uploading " + pct + "%  ·  " + formatSize(loaded) + " / " + formatSize(file.size) +
+               "  ·  " + formatSize(speed) + "/s");
+      } else {
+        status("Uploading  ·  " + formatSize(loaded) + "  ·  " + formatSize(speed) + "/s");
+      }
+    };
+    xhr.onload = () => {
+      if (generation !== uploadGeneration) return;
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resetUploadUi();
+        status(xhr.responseText, "ok");
+        load();
+        return;
+      }
+      if (xhr.status === 409) {
+        const m = /^size=(\d+)/.exec(xhr.responseText || "");
+        scheduleRetry(m ? Number(m[1]) : 0);
+        return;
+      }
+      if (xhr.status >= 400 && xhr.status < 500) {
+        failUpload(xhr.responseText || "Upload rejected");
+        return;
+      }
+      scheduleRetry();
+    };
+    xhr.onerror = () => scheduleRetry();
+    xhr.ontimeout = () => scheduleRetry();
+    xhr.onabort = () => {
+      if (generation !== uploadGeneration) return;
+      resetUploadUi();
+      status("Upload canceled");
+      load();
+    };
+    xhr.open("POST", "/upload");
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.setRequestHeader("X-File-Path", encodeURIComponent(dir));
+    xhr.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
+    xhr.setRequestHeader("X-File-Offset", String(offset));
+    xhr.send(offset ? file.slice(offset) : file);
   };
-  xhr.onabort = () => { resetUploadUi(); status("Upload canceled"); load(); };
-  xhr.open("POST", "/upload");
-  xhr.setRequestHeader("Content-Type", "application/octet-stream");
-  xhr.setRequestHeader("X-File-Path", encodeURIComponent(path));
-  xhr.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
-  xhr.send(file);
+
+  if (!attempt) {
+    sendAt(0);
+    return;
+  }
+  if (typeof knownSize === "number") {
+    sendAt(knownSize);
+    return;
+  }
+  fetch("/api/partial?path=" + encodeURIComponent(dest), {cache: "no-store"})
+    .then(r => {
+      if (!r.ok) throw new Error("partial");
+      return r.json();
+    })
+    .then(j => sendAt(j && typeof j.size === "number" ? j.size : 0))
+    .catch(() => scheduleRetry());
 }
 
 function cancelUpload() {

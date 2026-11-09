@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <vector>
@@ -63,9 +64,50 @@ const char* basenameOf(const char* path) {
   return slash ? slash + 1 : path;
 }
 
+bool hasSuffix(const char* name, const char* suffix) {
+  const size_t nameLen = strlen(name);
+  const size_t suffixLen = strlen(suffix);
+  return nameLen >= suffixLen && memcmp(name + nameLen - suffixLen, suffix, suffixLen) == 0;
+}
+
 bool isProtectedPath(const char* path) {
   const char* name = basenameOf(path);
-  return name[0] == '.' || strcmp(name, "System Volume Information") == 0;
+  // ".part" is an in-progress upload. Hide it so a retry can finish the file
+  // without the partial showing up as a book.
+  return name[0] == '.' || hasSuffix(name, ".part") || strcmp(name, "System Volume Information") == 0;
+}
+
+bool validUploadName(const std::string& name) {
+  if (name.empty() || name == "." || name == ".." || name.size() > 250) {
+    return false;
+  }
+  return name.find('/') == std::string::npos && name.find('\\') == std::string::npos;
+}
+
+std::string partialFor(const std::string& dest) { return dest + ".part"; }
+
+// Empty header means 0. `ok` is false when the header is present but not a
+// base-10 integer, so a bad retry can't append at the wrong place.
+uint64_t parseOffset(const String& text, bool* ok) {
+  *ok = true;
+  if (text.isEmpty()) {
+    return 0;
+  }
+  const std::string value = text.c_str();
+  if (value.empty()) {
+    return 0;
+  }
+  if (value[0] == '-') {
+    *ok = false;
+    return 0;
+  }
+  char* end = nullptr;
+  const unsigned long long parsed = std::strtoull(value.c_str(), &end, 10);
+  if (end == value.c_str() || *end != '\0') {
+    *ok = false;
+    return 0;
+  }
+  return parsed;
 }
 
 // WebServer::handleClient() sets a 5s socket timeout before parsing. That's
@@ -76,10 +118,31 @@ bool isProtectedPath(const char* path) {
 constexpr uint32_t kUploadSocketTimeoutMs = 20000;
 constexpr uint64_t kMaxPreallocateBytes = 2ull * 1024 * 1024;
 constexpr size_t kMaxListEntries = 256;
+// Short enough that a blocking SPI write yields back to the Wi-Fi task.
+constexpr size_t kSdWriteSlice = 4096;
 
 void pumpNetwork() {
   feedLoopWDT();
   yield();
+}
+
+// NetworkClient::write() retries internally, then returns a short count.
+// Ignoring that count shifts the rest of the body and the browser reports a
+// failed download. A 0 return already burned that retry budget, so stop.
+bool writeAll(NetworkClient& client, const uint8_t* data, size_t len) {
+  size_t off = 0;
+  while (off < len) {
+    if (!client.connected()) {
+      return false;
+    }
+    const size_t n = client.write(data + off, len - off);
+    if (n == 0) {
+      return false;
+    }
+    off += n;
+    pumpNetwork();
+  }
+  return true;
 }
 
 // Removes directory contents (including hidden files the file list hides), then
@@ -179,8 +242,8 @@ bool FileTransferServer::begin() {
 
   // Query-string args aren't parsed for raw-body requests; path/name travel
   // as headers. Body size is WebServer::clientContentLength().
-  static const char* kCollectedHeaders[] = {"X-File-Path", "X-File-Name"};
-  server->collectHeaders(kCollectedHeaders, 2);
+  static const char* kCollectedHeaders[] = {"X-File-Path", "X-File-Name", "X-File-Offset"};
+  server->collectHeaders(kCollectedHeaders, 3);
 
   uploadHandler = new (std::nothrow) RawUploadHandler(*this);
   if (!uploadHandler) {
@@ -193,6 +256,7 @@ bool FileTransferServer::begin() {
   server->on("/api/status", HTTP_GET, [this]() { handleStatus(); });
   server->on("/api/timezone", HTTP_POST, [this]() { handleTimezone(); });
   server->on("/api/files", HTTP_GET, [this]() { handleFileList(); });
+  server->on("/api/partial", HTTP_GET, [this]() { handlePartial(); });
   server->on("/download", HTTP_GET, [this]() { handleDownload(); });
   server->on("/mkdir", HTTP_POST, [this]() { handleMkdir(); });
   server->on("/rename", HTTP_POST, [this]() { handleRename(); });
@@ -222,7 +286,13 @@ bool FileTransferServer::begin() {
 }
 
 void FileTransferServer::stop() {
-  resetUpload(true);
+  closeUploadFile(false);
+  // Resume only works while this screen is up. Drop the hidden partial so a
+  // cancelled transfer doesn't keep a second copy of the book on the card.
+  if (!upload.partialPath.empty()) {
+    Storage.remove(upload.partialPath.c_str());
+  }
+  resetUpload();
   if (mdnsStarted) {
     MDNS.end();
     mdnsStarted = false;
@@ -240,7 +310,7 @@ void FileTransferServer::stop() {
 }
 
 void FileTransferServer::handleClient() {
-  if (server && WiFi.status() == WL_CONNECTED) {
+  if (server) {
     server->handleClient();
   }
 }
@@ -320,7 +390,30 @@ void FileTransferServer::handleFileList() const {
     json += "}";
   }
   json.push_back(']');
+  server->sendHeader("Cache-Control", "no-store");
   server->send(200, "application/json", json.c_str());
+}
+
+void FileTransferServer::handlePartial() const {
+  if (!server->hasArg("path")) {
+    server->send(400, "application/json", "{\"size\":0}");
+    return;
+  }
+  const std::string path = server->arg("path").c_str();
+  if (isProtectedPath(path.c_str())) {
+    server->send(403, "application/json", "{\"size\":0}");
+    return;
+  }
+  uint64_t size = 0;
+  HalFile file;
+  const std::string partial = partialFor(path);
+  if (Storage.openFileForRead("XFER", partial.c_str(), file)) {
+    size = file.fileSize64();
+  }
+  char json[48];
+  snprintf(json, sizeof(json), "{\"size\":%llu}", static_cast<unsigned long long>(size));
+  server->sendHeader("Cache-Control", "no-store");
+  server->send(200, "application/json", json);
 }
 
 void FileTransferServer::handleDownload() const {
@@ -340,27 +433,37 @@ void FileTransferServer::handleDownload() const {
     return;
   }
 
+  constexpr size_t kChunkSize = kSdWriteSlice;
+  auto buffer = makeUniqueNoThrow<uint8_t[]>(kChunkSize);
+  if (!buffer) {
+    LOG_ERR("XFER", "OOM: download buffer");
+    server->send(500, "text/plain", "Out of memory");
+    return;
+  }
+
   std::string header = "attachment; filename=\"";
   header += basenameOf(path.c_str());
   header += '"';
   server->sendHeader("Content-Disposition", header.c_str());
+  server->sendHeader("Cache-Control", "no-store");
   server->setContentLength(file.fileSize());
   server->send(200, "application/octet-stream", "");
   server->client().setNoDelay(true);
+  server->client().setTimeout(kUploadSocketTimeoutMs);
 
-  constexpr size_t kChunkSize = 16384;
-  auto buffer = makeUniqueNoThrow<uint8_t[]>(kChunkSize);
-  if (!buffer) {
-    LOG_ERR("XFER", "OOM: download buffer");
-    return;
-  }
-  int n;
-  while ((n = file.read(buffer.get(), kChunkSize)) > 0) {
-    if (!server->client().connected()) {
+  while (true) {
+    const int n = file.read(buffer.get(), kChunkSize);
+    if (n < 0) {
+      LOG_ERR("XFER", "Download read failed: %s", path.c_str());
       break;
     }
-    server->client().write(buffer.get(), static_cast<size_t>(n));
-    pumpNetwork();
+    if (n == 0) {
+      break;
+    }
+    if (!writeAll(server->client(), buffer.get(), static_cast<size_t>(n))) {
+      LOG_ERR("XFER", "Download stalled: %s", path.c_str());
+      break;
+    }
   }
 }
 
@@ -368,24 +471,79 @@ void FileTransferServer::writeUploadBytes(const uint8_t* data, size_t len) {
   if (!upload.success || !upload.file || !len) {
     return;
   }
-  const size_t written = upload.file.write(data, len);
-  feedLoopWDT();
-  if (written != len) {
-    LOG_ERR("XFER", "Short upload write (%u of %u)", static_cast<unsigned>(written), static_cast<unsigned>(len));
+  size_t off = 0;
+  while (off < len) {
+    const size_t n = std::min(kSdWriteSlice, len - off);
+    const size_t written = upload.file.write(data + off, n);
+    upload.committed += written;
+    pumpNetwork();
+    if (written != n) {
+      LOG_ERR("XFER", "Short upload write (%u of %u)", static_cast<unsigned>(written), static_cast<unsigned>(n));
+      upload.success = false;
+      return;
+    }
+    off += n;
+  }
+}
+
+void FileTransferServer::resetUpload() {
+  upload.writeBufferPos = 0;
+  upload.preallocatedSize = 0;
+  upload.offset = 0;
+  upload.committed = 0;
+  upload.conflictSize = 0;
+  upload.file = HalFile();
+  upload.success = false;
+  upload.rejected = false;
+  upload.conflict = false;
+  upload.rejectReason.clear();
+  upload.destPath.clear();
+  upload.partialPath.clear();
+}
+
+void FileTransferServer::closeUploadFile(bool publish) {
+  if (upload.success) {
+    flushWriteBuffer();
+  }
+  if (upload.file) {
+    if (upload.preallocatedSize > upload.committed) {
+      if (!upload.file.truncate(upload.committed)) {
+        LOG_ERR("XFER", "Failed to trim %s", upload.partialPath.c_str());
+        upload.success = false;
+        const std::string partial = upload.partialPath;
+        upload.file = HalFile();
+        if (!partial.empty()) {
+          Storage.remove(partial.c_str());
+        }
+        return;
+      }
+    }
+    upload.file.flush();
+    upload.file.close();
+    upload.file = HalFile();
+  }
+  if (publish && upload.success && !publishPartial()) {
     upload.success = false;
   }
 }
 
-void FileTransferServer::resetUpload(bool removePartial) {
-  upload.writeBufferPos = 0;
-  upload.preallocatedSize = 0;
-  const std::string path = upload.destPath;
-  const bool hadFile = static_cast<bool>(upload.file);
-  upload.file = HalFile();
-  upload.success = false;
-  if (removePartial && hadFile && !path.empty()) {
-    Storage.remove(path.c_str());
+bool FileTransferServer::publishPartial() {
+  if (upload.partialPath.empty() || upload.destPath.empty()) {
+    return false;
   }
+  if (Storage.exists(upload.destPath.c_str())) {
+    BookCache::removeFor(upload.destPath.c_str());
+    if (!Storage.remove(upload.destPath.c_str())) {
+      LOG_ERR("XFER", "Failed to replace %s", upload.destPath.c_str());
+      return false;
+    }
+  }
+  if (!Storage.rename(upload.partialPath.c_str(), upload.destPath.c_str())) {
+    LOG_ERR("XFER", "Failed to publish %s", upload.destPath.c_str());
+    return false;
+  }
+  BookCache::removeFor(upload.destPath.c_str());
+  return true;
 }
 
 void FileTransferServer::flushWriteBuffer() {
@@ -397,42 +555,103 @@ void FileTransferServer::flushWriteBuffer() {
 }
 
 void FileTransferServer::handleUploadStart() {
-  resetUpload(true);
+  // Previous request already closed its file. Remember a leftover partial so
+  // a different file doesn't leave it behind, then reset before reading
+  // `success` — a stale success flag would publish again.
+  const std::string leftoverPartial = upload.partialPath;
+  resetUpload();
   server->client().setNoDelay(true);
   server->client().setTimeout(kUploadSocketTimeoutMs);
 
   const std::string dir = WebServer::urlDecode(server->header("X-File-Path")).c_str();
   const std::string name = WebServer::urlDecode(server->header("X-File-Name")).c_str();
-  if (name.empty()) {
-    LOG_ERR("XFER", "Upload missing X-File-Name header");
+  if (!validUploadName(name) || isProtectedPath(name.c_str())) {
+    LOG_ERR("XFER", "Rejected upload name");
+    upload.partialPath = leftoverPartial;
+    upload.rejected = true;
+    upload.rejectReason = name.empty() ? "Missing file name" : "Invalid file name";
     return;
   }
   const char* ext = strrchr(name.c_str(), '.');
   if (ext && (strcasecmp(ext, ".xgf2") == 0 || strcasecmp(ext, ".xtch") == 0)) {
     LOG_ERR("XFER", "Rejected %s upload", ext);
+    upload.partialPath = leftoverPartial;
+    upload.rejected = true;
+    upload.rejectReason = "File type not allowed";
     return;
   }
+
+  bool offsetOk = false;
+  const uint64_t offset = parseOffset(server->header("X-File-Offset"), &offsetOk);
+  if (!offsetOk) {
+    upload.partialPath = leftoverPartial;
+    upload.rejected = true;
+    upload.rejectReason = "Bad X-File-Offset";
+    return;
+  }
+
   upload.destPath = joinPath(dir.empty() ? "/" : dir.c_str(), name.c_str());
+  upload.partialPath = partialFor(upload.destPath);
+  if (!leftoverPartial.empty() && leftoverPartial != upload.partialPath) {
+    Storage.remove(leftoverPartial.c_str());
+  }
+  upload.offset = offset;
   // FAT open/preAllocate can block; yield so lwIP can ACK bytes already in flight.
   pumpNetwork();
-  if (!Storage.openFileForWrite("XFER", upload.destPath.c_str(), upload.file)) {
-    LOG_ERR("XFER", "Failed to create %s", upload.destPath.c_str());
+
+  if (offset == 0) {
+    if (!Storage.openFileForWrite("XFER", upload.partialPath.c_str(), upload.file)) {
+      LOG_ERR("XFER", "Failed to create %s", upload.partialPath.c_str());
+      return;
+    }
+    upload.committed = 0;
+    upload.success = true;
+
+    const int contentLength = server->clientContentLength();
+    // Full-file preAllocate of a large book can stall SPI long enough to trip
+    // the task WDT and leave the card mid-FAT-update (needs a power cycle).
+    if (contentLength > 0 && static_cast<uint64_t>(contentLength) <= kMaxPreallocateBytes) {
+      pumpNetwork();
+      if (upload.file.preAllocate(static_cast<uint64_t>(contentLength))) {
+        upload.preallocatedSize = static_cast<uint64_t>(contentLength);
+        LOG_INF("XFER", "preAllocate %d bytes", contentLength);
+      } else {
+        LOG_ERR("XFER", "preAllocate %d failed", contentLength);
+      }
+    }
+    pumpNetwork();
     return;
   }
-  upload.success = true;
 
-  const int contentLength = server->clientContentLength();
-  // Full-file preAllocate of a large book can stall SPI long enough to trip
-  // the task WDT and leave the card mid-FAT-update (needs a power cycle).
-  if (contentLength > 0 && static_cast<uint64_t>(contentLength) <= kMaxPreallocateBytes) {
-    pumpNetwork();
-    if (upload.file.preAllocate(static_cast<uint64_t>(contentLength))) {
-      upload.preallocatedSize = static_cast<uint64_t>(contentLength);
-      LOG_INF("XFER", "preAllocate %d bytes", contentLength);
-    } else {
-      LOG_ERR("XFER", "preAllocate %d failed", contentLength);
-    }
+  upload.file = Storage.open(upload.partialPath.c_str(), O_RDWR);
+  if (!upload.file) {
+    LOG_ERR("XFER", "No partial to resume for %s", upload.destPath.c_str());
+    upload.conflict = true;
+    upload.conflictSize = 0;
+    return;
   }
+  const uint64_t have = upload.file.fileSize64();
+  if (offset > have) {
+    LOG_ERR("XFER", "Offset %llu past partial %llu for %s", static_cast<unsigned long long>(offset),
+            static_cast<unsigned long long>(have), upload.destPath.c_str());
+    upload.conflict = true;
+    upload.conflictSize = have;
+    upload.file = HalFile();
+    return;
+  }
+  if (offset < have && !upload.file.truncate(offset)) {
+    LOG_ERR("XFER", "Failed to trim %s", upload.partialPath.c_str());
+    upload.file = HalFile();
+    return;
+  }
+  if (!upload.file.seek64(offset)) {
+    LOG_ERR("XFER", "Failed to seek %s", upload.partialPath.c_str());
+    upload.file = HalFile();
+    return;
+  }
+  upload.committed = offset;
+  upload.success = true;
+  LOG_INF("XFER", "Resume %s at %llu", upload.destPath.c_str(), static_cast<unsigned long long>(offset));
   pumpNetwork();
 }
 
@@ -461,28 +680,25 @@ void FileTransferServer::handleUploadChunk(const uint8_t* data, size_t len) {
 }
 
 void FileTransferServer::handleUploadEnd(size_t totalBytes) {
-  if (upload.file) {
-    flushWriteBuffer();
-    if (upload.success && upload.preallocatedSize > totalBytes) {
-      upload.file.truncate(totalBytes);
-    }
-    upload.file.flush();
-    upload.file.close();
-    upload.file = HalFile();
-  }
+  closeUploadFile(true);
   if (upload.success) {
-    BookCache::removeFor(upload.destPath.c_str());
-    LOG_INF("XFER", "Uploaded %s (%lu bytes)", upload.destPath.c_str(), static_cast<unsigned long>(totalBytes));
-  } else if (!upload.destPath.empty()) {
-    Storage.remove(upload.destPath.c_str());
-    LOG_ERR("XFER", "Upload failed, removed %s", upload.destPath.c_str());
+    LOG_INF("XFER", "Uploaded %s (%llu bytes, request %lu)", upload.destPath.c_str(),
+            static_cast<unsigned long long>(upload.committed), static_cast<unsigned long>(totalBytes));
+  } else if (upload.conflict) {
+    LOG_ERR("XFER", "Upload offset mismatch for %s (have %llu)", upload.destPath.c_str(),
+            static_cast<unsigned long long>(upload.conflictSize));
+  } else if (!upload.rejected) {
+    LOG_ERR("XFER", "Upload failed: %s", upload.destPath.c_str());
   }
   pumpNetwork();
 }
 
 void FileTransferServer::handleUploadAbort() {
-  LOG_ERR("XFER", "Upload aborted: %s", upload.destPath.c_str());
-  resetUpload(true);
+  closeUploadFile(false);
+  LOG_ERR("XFER", "Upload aborted: %s at %llu", upload.destPath.c_str(),
+          static_cast<unsigned long long>(upload.committed));
+  // Keep destPath / partialPath. The browser retries against the bytes on
+  // the card; stop() deletes the partial if the screen is left instead.
 }
 
 void FileTransferServer::sendUploadResponse() const {
@@ -491,9 +707,19 @@ void FileTransferServer::sendUploadResponse() const {
     std::string msg = "File uploaded successfully: ";
     msg += basenameOf(upload.destPath.c_str());
     server->send(200, "text/plain", msg.c_str());
-  } else {
-    server->send(500, "text/plain", "Upload failed");
+    return;
   }
+  if (upload.rejected) {
+    server->send(400, "text/plain", upload.rejectReason.empty() ? "Upload rejected" : upload.rejectReason.c_str());
+    return;
+  }
+  if (upload.conflict) {
+    char body[48];
+    snprintf(body, sizeof(body), "size=%llu", static_cast<unsigned long long>(upload.conflictSize));
+    server->send(409, "text/plain", body);
+    return;
+  }
+  server->send(500, "text/plain", "Upload failed");
 }
 
 void FileTransferServer::handleMkdir() const {
@@ -577,6 +803,7 @@ void FileTransferServer::handleDelete() const {
     ok = true;
   }
   if (ok) {
+    Storage.remove(partialFor(path).c_str());
     LOG_INF("XFER", "Deleted %s", path.c_str());
     server->send(200, "text/plain", "OK");
   } else {

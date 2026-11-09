@@ -32,7 +32,9 @@ void FileTransferScreen::onExit() {
 }
 
 void FileTransferScreen::loop() {
-  if (started && WiFi.status() == WL_CONNECTED) {
+  // Keep reading even if Wi-Fi status flickers. Skipping a loop lets a stall
+  // sit until the socket timeout, which is what drops in-progress transfers.
+  if (started) {
     server.handleClient();
   }
   if (input.wasReleased(MappedInput::Button::Back)) {
