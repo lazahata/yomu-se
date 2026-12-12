@@ -1,7 +1,7 @@
 name: Release
 
 # Push a tag like v0.1.0 (must match [yomu] version in platformio.ini).
-# Builds x3 and x4c and attaches the .bin files to a GitHub Release.
+# Builds x3 and attaches yomu-x3.bin to a GitHub Release.
 
 on:
   push:
@@ -14,14 +14,6 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - pio_env: x3
-            asset: yomu-x3.bin
-          - pio_env: x4c
-            asset: yomu-x4c.bin
     steps:
       - uses: actions/checkout@v6
         with:
@@ -56,15 +48,15 @@ jobs:
           restore-keys: pio-${{ runner.os }}-
 
       - name: Build
-        run: pio run -e ${{ matrix.pio_env }} -j1
+        run: pio run -e x3 -j1
 
       - name: Name release asset
-        run: cp ".pio/build/${{ matrix.pio_env }}/firmware.bin" "${{ matrix.asset }}"
+        run: cp .pio/build/x3/firmware.bin yomu-x3.bin
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}
+          name: yomu-x3.bin
+          path: yomu-x3.bin
           if-no-files-found: error
 
   publish:
@@ -80,14 +72,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NOTES: |
-            Download the .bin for your device. Copy it to the SD card, then Settings → Update firmware. Recovery at wake is Up + Power on the X3, and Down + Power on the X4 Classic.
+            Download `yomu-x3.bin` and copy it to the SD card, then Settings → Update firmware. Recovery at wake is Up + Power.
 
             - `yomu-x3.bin` — Xteink X3 (528×792 pages)
-            - `yomu-x4c.bin` — Xteink X4 Classic (480×800 pages)
         run: |
           gh release create "${{ github.ref_name }}" \
             dist/yomu-x3.bin \
-            dist/yomu-x4c.bin \
             --repo "${{ github.repository }}" \
             --title "${{ github.ref_name }}" \
             --generate-notes \

@@ -23,7 +23,7 @@ struct Settings {
   uint8_t gyroAutoOffSeconds = 60;  // IMU auto-lock; 0 = none, else 30/45/60. Same slot as old clockModeSeconds.
   uint8_t refreshEveryNPages = 5;
   uint8_t nightMode = 0;
-  uint8_t tiltPageTurn = 0;  // 0 = off, 1 = on (flick either direction pages forward, X3 only)
+  uint8_t tiltPageTurn = 0;  // 0 = off, 1 = on (flick either direction pages forward)
   char lastBookPath[200]{};
   uint8_t trueSleepMinutes = kSleepNone;  // deep sleep; see kSleep*
   uint8_t clockHasBeenSynced = 0;  // set after a successful NTP write to the RTC

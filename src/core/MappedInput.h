@@ -6,8 +6,7 @@
 
 class MappedInput {
  public:
-  // PageBack/PageForward are the page keys (X3 side buttons and the X4 Classic
-  // up-down keys). On X4 Classic those keys are the two side buttons.
+  // PageBack/PageForward are the side page keys (Up/Down).
   enum class Button : uint8_t { Back, Confirm, Left, Right, Up, Down, Power, PageBack, PageForward };
 
   explicit MappedInput(HalGPIO& gpio) : gpio(gpio) {}
@@ -36,8 +35,8 @@ class MappedInput {
   // queued during a blocking refresh.
   int consumeHorizontalDelta();
   int consumeVerticalDelta();
-  // Reader paging, every device: both side buttons (Up and Down) and Left go
-  // back; Right goes forward. In a menu Up and Down still move the list.
+  // Reader paging: both side buttons (Up and Down) and Left go back; Right goes
+  // forward. In a menu Up and Down still move the list.
   // A short power press is Back on every screen. A long power hold still sleeps.
   int consumeReaderPageDelta();
 

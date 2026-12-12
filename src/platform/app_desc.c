@@ -1,6 +1,6 @@
 // The prebuilt libesp_app_format.a defines a weak esp_app_desc. This strong
 // copy is the one the image boots with. The eFuse range and MMU page size
-// match that descriptor on the C3 and the S3.
+// match that descriptor on the ESP32-C3.
 #include "esp_app_desc.h"
 
 #ifndef YOMU_VERSION

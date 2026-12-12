@@ -64,7 +64,6 @@ static void logBoot(HalGPIO::WakeupReason wakeupReason) {
 // if the rail sags during a long write, which cuts power and comes back as a
 // power-on reset. The pad hold keeps the level; sleep releases it first.
 static void holdX3PowerRail() {
-#if FREEINK_DEVICE_X3
   const int8_t pin = BoardConfig::ACTIVE.sd.powerEnable;
   if (pin < 0) {
     return;
@@ -74,7 +73,6 @@ static void holdX3PowerRail() {
   gpio_set_direction(rail, GPIO_MODE_OUTPUT);
   gpio_set_level(rail, 1);
   gpio_hold_en(rail);
-#endif
 }
 
 // A card from the previous directory name still opens.
@@ -143,9 +141,6 @@ void setup() {
   wifiCredentials.load();
   Frontlight.begin(0, 0, false);
 
-  // X4 Classic maps Up to GPIO0, an ESP32-S3 boot strap. Recovery is the
-  // other side key (Down, GPIO7) so a stuck strap cannot loop recovery.
-  const uint8_t recoveryButton = BoardConfig::isX4Classic() ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP;
   bool recoveryFirmware = false;
   switch (wakeupReason) {
     case HalGPIO::WakeupReason::PowerButton: {
@@ -154,35 +149,29 @@ void setup() {
       const unsigned long settleStart = millis();
       while (millis() - settleStart < 500) {
         gpio.update();
-        if (gpio.isPressed(recoveryButton)) {
+        if (gpio.isPressed(HalGPIO::BTN_UP)) {
           recoveryFirmware = true;
           break;
         }
         delay(10);
       }
       if (recoveryFirmware) {
-        LOG_INF("MAIN", "Recovery firmware mode (%s + POWER)", BoardConfig::isX4Classic() ? "DOWN" : "UP");
+        LOG_INF("MAIN", "Recovery firmware mode (UP + POWER)");
       }
       break;
     }
     case HalGPIO::WakeupReason::AfterUSBPower:
-      // Native USB on the S3 shares the cable with serial. Sleeping here loops
-      // a replug straight back into sleep. The X3 charge-sleeps instead.
-      if (BoardConfig::isX4Classic()) {
-        LOG_INF("MAIN", "USB-power wake, staying up");
-        break;
-      }
       LOG_INF("MAIN", "USB-power wake, sleeping");
       sdlog::flush();
       Storage.shutdown();
       powerManager.startDeepSleep(gpio);
       break;
     default:
-      // Allow recovery on boot-loops (WakeupReason::Other) if recovery key is held.
+      // Allow recovery on boot-loops (WakeupReason::Other) if Up is held.
       gpio.update();
-      if (gpio.isPressed(recoveryButton)) {
+      if (gpio.isPressed(HalGPIO::BTN_UP)) {
         recoveryFirmware = true;
-        LOG_INF("MAIN", "Recovery firmware mode (%s held at boot)", BoardConfig::isX4Classic() ? "DOWN" : "UP");
+        LOG_INF("MAIN", "Recovery firmware mode (UP held at boot)");
       }
       break;
   }

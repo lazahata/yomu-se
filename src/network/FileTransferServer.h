@@ -17,7 +17,7 @@ class FileTransferServer {
   ~FileTransferServer();
 
   // Starts listening on port 80. Call once Wi-Fi is connected. Advertises
-  // "x3.local" or "x4c.local" via mDNS depending on the running device.
+  // "x3.local" via mDNS.
   bool begin();
   void stop();
   void handleClient();

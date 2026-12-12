@@ -18,16 +18,9 @@
 
 class HalGPIO {
  public:
-  enum class DeviceType : uint8_t { X4, X3 };
-
   HalGPIO() = default;
 
-  bool deviceIsX3() const { return _deviceType == DeviceType::X3; }
-
-  // "x3" or "x4c". X4 Classic keeps DeviceType::X4: it is not an X3.
-  const char* shortName() const;
-
-  bool isXteinkDevice() const;
+  const char* shortName() const { return "x3"; }
 
   void begin();
   void update();
@@ -57,7 +50,6 @@ class HalGPIO {
 
  private:
   InputManager inputMgr;
-  DeviceType _deviceType = DeviceType::X4;
 };
 
 extern HalGPIO gpio;

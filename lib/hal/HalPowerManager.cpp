@@ -13,8 +13,7 @@
 
 HalPowerManager powerManager;  // Singleton instance
 
-// GPIO13 gates the X3 battery MOSFET. Other boards use it for unrelated
-// signals, including the X4 Pro display chip select.
+// GPIO13 gates the X3 battery MOSFET.
 static constexpr gpio_num_t XTEINK_C3_GPIO13 = GPIO_NUM_13;
 
 void HalPowerManager::begin() {
@@ -63,19 +62,15 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
   logSerial.end();
 #endif
 
-#if !SOC_PM_SUPPORT_EXT1_WAKEUP
-  if (gpio.isXteinkDevice()) {
-    // GPIO13 gates the battery MOSFET on the X3; driving it low is the battery
-    // power-off (the SDK wake source still handles USB power).
-    // Release any surviving pad hold first: hold_en survives deep sleep via
-    // the SDK's deepSleep() (esp_sleep_config_gpio_isolate +
-    // gpio_deep_sleep_hold_en), and a held pad silently ignores the drive.
-    gpio_hold_dis(XTEINK_C3_GPIO13);
-    gpio_set_direction(XTEINK_C3_GPIO13, GPIO_MODE_OUTPUT);
-    gpio_set_level(XTEINK_C3_GPIO13, 0);
-    gpio_hold_en(XTEINK_C3_GPIO13);
-  }
-#endif
+  // GPIO13 gates the battery MOSFET on the X3; driving it low is the battery
+  // power-off (the SDK wake source still handles USB power).
+  // Release any surviving pad hold first: hold_en survives deep sleep via
+  // the SDK's deepSleep() (esp_sleep_config_gpio_isolate +
+  // gpio_deep_sleep_hold_en), and a held pad silently ignores the drive.
+  gpio_hold_dis(XTEINK_C3_GPIO13);
+  gpio_set_direction(XTEINK_C3_GPIO13, GPIO_MODE_OUTPUT);
+  gpio_set_level(XTEINK_C3_GPIO13, 0);
+  gpio_hold_en(XTEINK_C3_GPIO13);
 
   // Cut gated peripheral rails (SD/EPD/etc.) and hold their enables off
   // through deep sleep so peripherals don't drain the battery. Must run after

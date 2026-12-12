@@ -22,9 +22,7 @@ const char* refreshName(const HalDisplay::RefreshMode mode) {
 HalDisplay::HalDisplay() : einkDisplay(EPD_SCLK, EPD_MOSI, EPD_CS, EPD_DC, EPD_RST, EPD_BUSY) {}
 
 void HalDisplay::begin() {
-  if (gpio.deviceIsX3()) {
-    einkDisplay.setDisplayX3();
-  }
+  einkDisplay.setDisplayX3();
   einkDisplay.begin();
 
   // Resync after a wake that did not leave the panel showing this framebuffer.

@@ -48,12 +48,6 @@ void HalStorage::shutdown() {
 
 bool HalStorage::remount(const uint32_t spiHz, const bool powerCycle) {
   StorageLock lock;
-#if FREEINK_SD_SDMMC
-  (void)spiHz;
-  (void)powerCycle;
-  SDCard.shutdown();
-  return SDCard.begin();
-#else
   const auto cutRail = []() {
     const auto& sd = BoardConfig::ACTIVE.sd;
     if (sd.powerEnable < 0) {
@@ -85,7 +79,6 @@ bool HalStorage::remount(const uint32_t spiHz, const bool powerCycle) {
     return SDCard.begin();
   }
   return false;
-#endif
 }
 
 std::vector<String> HalStorage::listFiles(const char* path, int maxFiles) {

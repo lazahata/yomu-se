@@ -36,13 +36,7 @@ void setError(const char* e) { gError = e ? e : "invalid firmware"; }
 const esp_partition_t* nextSlot() { return esp_ota_get_next_update_partition(nullptr); }
 
 uint16_t targetChipId() {
-#if defined(CONFIG_IDF_TARGET_ESP32C3)
   return static_cast<uint16_t>(ESP_CHIP_ID_ESP32C3);
-#elif defined(CONFIG_IDF_TARGET_ESP32S3)
-  return static_cast<uint16_t>(ESP_CHIP_ID_ESP32S3);
-#else
-#error "Unsupported IDF target for SdUpdate"
-#endif
 }
 
 std::unique_ptr<uint8_t[]> allocChunkBuf(size_t* capOut) {

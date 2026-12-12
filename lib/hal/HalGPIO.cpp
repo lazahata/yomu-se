@@ -1,4 +1,3 @@
-#include <BatteryMonitor.h>
 #include <HalGPIO.h>
 #include <SPI.h>
 #include <Wire.h>
@@ -53,23 +52,10 @@ bool readBQ27220CurrentMA(int16_t* outCurrent) {
 }  // namespace X3GPIO
 
 void HalGPIO::begin() {
-#if FREEINK_DEVICE_X3 && !FREEINK_DEVICE_X4 && !FREEINK_DEVICE_X4CLASSIC
-  _deviceType = DeviceType::X3;
   BoardConfig::selectDevice(BoardConfig::Board::XteinkX3);
-#elif FREEINK_DEVICE_X4CLASSIC && !FREEINK_DEVICE_X3 && !FREEINK_DEVICE_X4
-  // Both side keys (Up/GPIO0 and Down/GPIO7) page back in the reader. The four
-  // bottom keys are Left, Right, Confirm, and Back. A short power press is Back.
-  _deviceType = DeviceType::X4;
-  BoardConfig::selectDevice(BoardConfig::Board::XteinkX4Classic);
-#else
-#error "Build one device per firmware env (e.g. -DFREEINK_DEVICE_X3=1)."
-#endif
 
-  // Per-batch panel. X3: UC8253/UC8279. X4 Classic: SSD1677/UC8179/UC8279.
-  // Probe before SPI owns the display pins. X3's facade keys off the sibling
-  // board profile. X4 Classic has no MISO; the probe reads VER half-duplex.
+  // Per-batch panel (UC8253 / UC8279). Probe before SPI owns the display pins.
   freeink::applyXteinkDisplayController();
-#if FREEINK_DEVICE_X3
   if (BoardConfig::ACTIVE.displayController == BoardConfig::DisplayController::UC8279) {
     BoardConfig::selectDevice(BoardConfig::Board::XteinkX3Uc8279);
   }
@@ -77,16 +63,8 @@ void HalGPIO::begin() {
   // divider). FileTransferServer's WritePacer may adjust this per card during
   // uploads and restores it when stopping.
   BoardConfig::ACTIVE.sd.spiHz = 10000000;
-  // C3 display bus. X4 Classic pins come from the board profile inside
-  // display.begin(); claiming these GPIOs would steal its buttons and reset.
   SPI.begin(EPD_SCLK, SPI_MISO, EPD_MOSI, EPD_CS);
-#endif
   inputMgr.begin();
-}
-
-const char* HalGPIO::shortName() const {
-  if (deviceIsX3()) return "x3";
-  return "x4c";
 }
 
 void HalGPIO::update() { inputMgr.update(); }
@@ -103,17 +81,7 @@ bool HalGPIO::wasAnyReleased() const { return inputMgr.wasAnyReleased(); }
 
 unsigned long HalGPIO::getPowerButtonHeldTime() const { return inputMgr.getPowerButtonHeldTime(); }
 
-bool HalGPIO::isXteinkDevice() const {
-  return BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX3 ||
-         BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX3Uc8279;
-}
-
 bool HalGPIO::verifyPowerButtonWakeup(uint16_t requiredDurationMs, bool shortPressAllowed) {
-  // X4 Pro wakes on any power-button press; other boards retain the configured
-  // hold-duration verification below.
-  if (BoardConfig::isX4Pro() || BoardConfig::ACTIVE.input.power < 0) {
-    return true;
-  }
   if (shortPressAllowed) {
     // Fast path - no duration check needed
     return true;
@@ -147,26 +115,16 @@ bool HalGPIO::verifyPowerButtonWakeup(uint16_t requiredDurationMs, bool shortPre
 }
 
 bool HalGPIO::isUsbConnected() const {
-  if (deviceIsX3()) {
-    // X3: infer USB/charging via BQ27220 Current() register (0x0C, signed mA).
-    // Positive current means charging.
-    for (uint8_t attempt = 0; attempt < 2; ++attempt) {
-      int16_t currentMa = 0;
-      if (X3GPIO::readBQ27220CurrentMA(&currentMa)) {
-        return currentMa > 0;
-      }
-      delay(2);
+  // Infer USB/charging via BQ27220 Current() register (0x0C, signed mA).
+  // Positive current means charging.
+  for (uint8_t attempt = 0; attempt < 2; ++attempt) {
+    int16_t currentMa = 0;
+    if (X3GPIO::readBQ27220CurrentMA(&currentMa)) {
+      return currentMa > 0;
     }
-    return false;
+    delay(2);
   }
-  if (BoardConfig::ACTIVE.usbDetect >= 0) {
-    return digitalRead(BoardConfig::ACTIVE.usbDetect) == HIGH;
-  }
-  // X4 Classic has no USB-detect GPIO. The CW2017 cannot see VBUS, so the
-  // charge STAT pin (GPIO21, active high) stands in. A full battery that has
-  // stopped charging reads as unplugged.
-  static const BatteryMonitor battery;
-  return battery.isCharging();
+  return false;
 }
 
 HalGPIO::WakeupReason HalGPIO::getWakeupReason() const {

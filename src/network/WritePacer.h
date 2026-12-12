@@ -3,16 +3,16 @@
 #include <cstddef>
 #include <cstdint>
 
-// Adapts SD write parameters (SPI clock on X3, write slice size, CMD24 vs CMD25,
-// inter-slice yield, and browser chunk/pacing hints) to each device and SD card.
+// Adapts SD write parameters (SPI clock, write slice size, CMD24 vs CMD25,
+// inter-slice yield, and browser chunk/pacing hints) to each SD card on the X3.
 //
-// Starts from the card's saved level in `/.yomu/xfer.txt` (or the device default),
+// Starts from the card's saved level in `/.yomu/xfer.txt` (or the default),
 // demotes immediately on any write retry or failure, and promotes after sustained
 // error-free writes up to a session ceiling.
 class WritePacer {
  public:
   struct Profile {
-    uint32_t spiHz;        // X3 SPI clock (0 on SDMMC devices)
+    uint32_t spiHz;        // SD SPI clock (Hz)
     uint16_t sliceBytes;   // Max bytes per HalFile::write() call
     uint8_t sliceYieldMs;  // Extra delay after each slice (ms)
     bool multiSector;      // True when sliceBytes > 512 (CMD25 on SPI)
@@ -22,7 +22,7 @@ class WritePacer {
   };
 
   void begin();
-  // Saves any pending learned level and restores the X3 boot SPI clock.
+  // Saves any pending learned level and restores the boot SPI clock.
   // Caller must close all open HalFiles first.
   void stop();
 

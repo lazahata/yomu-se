@@ -19,8 +19,6 @@ constexpr uint64_t kPromoteBytes = 8ull * 1024 * 1024;
 constexpr uint64_t kCeilingClearBytes = 64ull * 1024 * 1024;
 constexpr uint16_t kRemountPaceMs = 250;
 
-#if FREEINK_DEVICE_X3
-constexpr const char* kDeviceKey = "x3";
 constexpr uint32_t kDefaultBootSpiHz = 10000000;
 constexpr uint8_t kDefaultLevel = 2;
 constexpr uint8_t kSafeCmd24Level = 2;
@@ -34,42 +32,21 @@ constexpr WritePacer::Profile kProfiles[] = {
     {16000000, 4096, 0, true, 512u * 1024, 1024u * 1024, 0},
     {20000000, 4096, 0, true, 512u * 1024, 1024u * 1024, 0},
 };
-#else
-constexpr const char* kDeviceKey = "x4c";
-constexpr uint8_t kDefaultLevel = 1;
-
-// Native 1-bit SDMMC at 40 MHz; SdmmcBlockDevice bounces in 4 KB DMA transfers.
-constexpr WritePacer::Profile kProfiles[] = {
-    {0, 512, 1, false, 128u * 1024, 256u * 1024, 60},
-    {0, 4096, 0, true, 256u * 1024, 1024u * 1024, 0},
-    {0, 16384, 0, true, 512u * 1024, 2048u * 1024, 0},
-};
-#endif
 
 constexpr uint8_t kLevelCount = static_cast<uint8_t>(sizeof(kProfiles) / sizeof(kProfiles[0]));
 
-// Parses `/.yomu/xfer.txt` lines of the form "<key> <level>".
-struct StoredLevels {
-  int8_t x3 = -1;
-  int8_t x4c = -1;
-};
-
-StoredLevels readStoredLevels() {
-  StoredLevels out;
+int8_t readStoredLevel() {
   char buf[128];
   if (Storage.readFileToBuffer(kXferProfilePath, buf, sizeof(buf)) == 0) {
-    return out;
+    return -1;
   }
   const char* p = buf;
   while (*p) {
     char key[16];
     int lvl = -1;
-    if (sscanf(p, "%15s %d", key, &lvl) == 2 && lvl >= 0 && lvl < 32) {
-      if (strcmp(key, "x3") == 0) {
-        out.x3 = static_cast<int8_t>(lvl);
-      } else if (strcmp(key, "x4c") == 0) {
-        out.x4c = static_cast<int8_t>(lvl);
-      }
+    if (sscanf(p, "%15s %d", key, &lvl) == 2 && strcmp(key, "x3") == 0 && lvl >= 0 &&
+        lvl < static_cast<int>(kLevelCount)) {
+      return static_cast<int8_t>(lvl);
     }
     const char* nl = strchr(p, '\n');
     if (!nl) {
@@ -77,7 +54,7 @@ StoredLevels readStoredLevels() {
     }
     p = nl + 1;
   }
-  return out;
+  return -1;
 }
 }  // namespace
 
@@ -89,20 +66,15 @@ void WritePacer::begin() {
   savePending = false;
   cleanBytesAtLevel = 0;
   cleanBytesSinceCeiling = 0;
-#if FREEINK_DEVICE_X3
   bootSpiHz = BoardConfig::ACTIVE.sd.spiHz != 0 ? BoardConfig::ACTIVE.sd.spiHz : kDefaultBootSpiHz;
   activeSpiHz = bootSpiHz;
-#else
-  bootSpiHz = 0;
-  activeSpiHz = 0;
-#endif
 
   loadLearnedLevel();
   if (needsClockChange()) {
     applyBusAction();
   }
   const Profile& p = profile();
-  LOG_INF("XFER", "Write pacer ready: %s level=%u/%u clk=%lu slice=%u saved=%d", kDeviceKey,
+  LOG_INF("XFER", "Write pacer ready: level=%u/%u clk=%lu slice=%u saved=%d",
           static_cast<unsigned>(currentLevel + 1), static_cast<unsigned>(kLevelCount),
           static_cast<unsigned long>(p.spiHz), static_cast<unsigned>(p.sliceBytes), static_cast<int>(savedLevel));
 }
@@ -111,7 +83,6 @@ void WritePacer::stop() {
   if (savePending && Storage.ready()) {
     saveLearnedLevel();
   }
-#if FREEINK_DEVICE_X3
   if (bootSpiHz != 0 && activeSpiHz != bootSpiHz) {
     if (Storage.remount(bootSpiHz, false)) {
       activeSpiHz = bootSpiHz;
@@ -120,7 +91,6 @@ void WritePacer::stop() {
       LOG_ERR("XFER", "Failed to restore SD SPI clock to %lu Hz", static_cast<unsigned long>(bootSpiHz));
     }
   }
-#endif
 }
 
 const WritePacer::Profile& WritePacer::profile() const { return kProfiles[currentLevel]; }
@@ -128,23 +98,12 @@ const WritePacer::Profile& WritePacer::profile() const { return kProfiles[curren
 uint8_t WritePacer::levelCount() const { return kLevelCount; }
 
 int WritePacer::maxWriteAttempts() const {
-#if FREEINK_DEVICE_X3
   // On SPI, a failed CMD25 write leaves SdFat without STOP_TRAN, so retrying
   // in place wastes 600 ms per attempt on a wedged card. Fail fast and recover.
-  if (profile().multiSector) {
-    return 1;
-  }
-#endif
-  return 6;
+  return profile().multiSector ? 1 : 6;
 }
 
-bool WritePacer::needsClockChange() const {
-#if FREEINK_DEVICE_X3
-  return profile().spiHz != activeSpiHz;
-#else
-  return false;
-#endif
-}
+bool WritePacer::needsClockChange() const { return profile().spiHz != activeSpiHz; }
 
 uint16_t WritePacer::responsePaceMs() const {
   const uint16_t base = profile().paceMs;
@@ -207,18 +166,13 @@ void WritePacer::onChunkAccepted(const uint64_t atOffset, const uint64_t bytes, 
 }
 
 void WritePacer::onWriteFailed(const char* reason, const uint64_t atOffset) {
-  const bool wasMulti = profile().multiSector;
   uint8_t target = currentLevel > 0 ? static_cast<uint8_t>(currentLevel - 1) : 0;
-#if FREEINK_DEVICE_X3
-  if (wasMulti) {
+  if (profile().multiSector) {
     // Drop straight to safe single-sector CMD24 and power-cycle the card in
     // case SdFat aborted CMD25 without STOP_TRAN.
     recoveryPending = true;
     target = std::min<uint8_t>(target, kSafeCmd24Level);
   }
-#else
-  (void)wasMulti;
-#endif
   demote(target, reason, atOffset);
 }
 
@@ -268,12 +222,7 @@ bool WritePacer::applyBusAction() {
 }
 
 void WritePacer::loadLearnedLevel() {
-  const StoredLevels stored = readStoredLevels();
-#if FREEINK_DEVICE_X3
-  const int8_t loaded = stored.x3;
-#else
-  const int8_t loaded = stored.x4c;
-#endif
+  const int8_t loaded = readStoredLevel();
   if (loaded >= 0 && loaded < static_cast<int8_t>(kLevelCount)) {
     currentLevel = static_cast<uint8_t>(loaded);
     savedLevel = loaded;
@@ -288,20 +237,8 @@ void WritePacer::saveLearnedLevel() {
   if (!Storage.ensureDirectoryExists(Settings::kDir)) {
     return;
   }
-  StoredLevels stored = readStoredLevels();
-#if FREEINK_DEVICE_X3
-  stored.x3 = savedLevel;
-#else
-  stored.x4c = savedLevel;
-#endif
-  char buf[64];
-  int len = 0;
-  if (stored.x3 >= 0) {
-    len += snprintf(buf + len, sizeof(buf) - static_cast<size_t>(len), "x3 %d\n", static_cast<int>(stored.x3));
-  }
-  if (stored.x4c >= 0 && len < static_cast<int>(sizeof(buf))) {
-    len += snprintf(buf + len, sizeof(buf) - static_cast<size_t>(len), "x4c %d\n", static_cast<int>(stored.x4c));
-  }
+  char buf[32];
+  const int len = snprintf(buf, sizeof(buf), "x3 %d\n", static_cast<int>(savedLevel));
   if (len <= 0 || len >= static_cast<int>(sizeof(buf))) {
     return;
   }
@@ -321,5 +258,5 @@ void WritePacer::saveLearnedLevel() {
     Storage.remove(kXferProfileTmpPath);
     return;
   }
-  LOG_INF("XFER", "Saved write profile %s=%d", kDeviceKey, static_cast<int>(savedLevel + 1));
+  LOG_INF("XFER", "Saved write profile x3=%d", static_cast<int>(savedLevel + 1));
 }

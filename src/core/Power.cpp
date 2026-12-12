@@ -48,9 +48,9 @@ void paintDeepSleepWhite() {
 }
 
 int iosPtToPx(const int pt) {
-  // iOS point: 1pt = 1/163 inch. X3 3.7" 528×792 ≈ 259 PPI; X4 Classic 4.26" 800×480 ≈ 219 PPI.
-  const int ppi = gpio.deviceIsX3() ? 259 : 219;
-  return (pt * ppi + 163 / 2) / 163;
+  // iOS point: 1pt = 1/163 inch. X3 3.7" 528×792 ≈ 259 PPI.
+  constexpr int kPpi = 259;
+  return (pt * kPpi + 163 / 2) / 163;
 }
 
 void paintReaderCornerDots(const bool gyroOff, const bool powerOff) {

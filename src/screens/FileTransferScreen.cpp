@@ -20,11 +20,9 @@ void FileTransferScreen::onEnter() {
   // NTP (monthly) / timezone HTTP must finish before WebServer binds sockets.
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
-#if FREEINK_DEVICE_X3
   // Dial back from 19.5 dBm max PA bursts on battery so the 3.3V rail and
   // shared SPI SD bus stay clean during sustained writes.
   WiFi.setTxPower(WIFI_POWER_15dBm);
-#endif
   ClockSync::onWifiConnected();
   started = server.begin();
   if (!started) {

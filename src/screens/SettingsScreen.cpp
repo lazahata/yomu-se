@@ -20,7 +20,7 @@
 #endif
 
 namespace {
-// Tilt page-turn is only offered on boards with the QMI8658 IMU (X3).
+// Tilt page-turn requires the QMI8658 IMU to have probed cleanly.
 bool hasTilt() { return halTiltSensor.isAvailable(); }
 constexpr int kLanguage = 0;
 constexpr int kSleep = 1;
