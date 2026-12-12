@@ -290,13 +290,11 @@ constexpr uint32_t kChunkSocketTimeoutMs = 5000;
 // Mirror progress to the sidecar this often. A power loss costs at most this
 // much re-send; the cost is one tiny file rewrite per stride.
 constexpr uint64_t kMetaStride = 1024ull * 1024;
-// Chunk size the page is told to use. 256 KB takes ~0.8s over Wi-Fi on the C3,
-// keeping TCP sessions short (reducing zero-window stalls) and halving what a
-// retried chunk re-sends.
-constexpr uint32_t kClientChunkBytes = 256u * 1024;
 // Sanity cap on a declared body. Independent of what we advertise, since a
 // client is free to send less.
 constexpr uint64_t kMaxChunkBytes = 4ull * 1024 * 1024;
+constexpr uint32_t kWriteErrorRetryMs = 350;
+constexpr uint32_t kRecoveryRetryMs = 700;
 const char kChunkUri[] = "/api/upload/chunk";
 
 // CRC-32/ISO-HDLC (the zlib / PNG polynomial). Residue starts at 0xFFFFFFFF
@@ -326,14 +324,59 @@ uint32_t crc32Feed(uint32_t crc, const uint8_t* data, size_t len) {
 }
 
 uint32_t crc32Finish(uint32_t crc) { return crc ^ 0xFFFFFFFFu; }
+
+uint32_t gf2MatrixTimes(const uint32_t* mat, uint32_t vec) {
+  uint32_t sum = 0;
+  while (vec) {
+    if (vec & 1u) {
+      sum ^= *mat;
+    }
+    vec >>= 1;
+    ++mat;
+  }
+  return sum;
+}
+
+void gf2MatrixSquare(uint32_t* square, const uint32_t* mat) {
+  for (int n = 0; n < 32; ++n) {
+    square[n] = gf2MatrixTimes(mat, mat[n]);
+  }
+}
+
+// Combines finalized CRCs of A and B (of length len2) into CRC(A || B).
+uint32_t crc32Combine(uint32_t crc1, uint32_t crc2, uint64_t len2) {
+  if (len2 == 0) {
+    return crc1;
+  }
+  uint32_t even[32];
+  uint32_t odd[32];
+  odd[0] = 0xEDB88320u;
+  uint32_t row = 1;
+  for (int n = 1; n < 32; ++n) {
+    odd[n] = row;
+    row <<= 1;
+  }
+  gf2MatrixSquare(even, odd);
+  gf2MatrixSquare(odd, even);
+  do {
+    gf2MatrixSquare(even, odd);
+    if (len2 & 1ull) {
+      crc1 = gf2MatrixTimes(even, crc1);
+    }
+    len2 >>= 1;
+    if (len2 == 0) {
+      break;
+    }
+    gf2MatrixSquare(odd, even);
+    if (len2 & 1ull) {
+      crc1 = gf2MatrixTimes(odd, crc1);
+    }
+    len2 >>= 1;
+  } while (len2 != 0);
+  return crc1 ^ crc2;
+}
+
 constexpr size_t kMaxListEntries = 256;
-// Single 512-byte sector so FatFile::write() uses self-contained CMD24
-// (writeSector) instead of CMD25 (writeSectors), which on a CRC error jumps to
-// spiStop() without sending STOP_TRAN and leaves the card wedged for retries.
-constexpr size_t kSdWriteSlice = 512;
-// Progressive backoff across retries (15..75 ms) lets a transient Wi-Fi TX
-// burst or SD flash erase finish instead of burning all attempts in <5 ms.
-constexpr int kWriteAttempts = 6;
 
 void pumpNetwork() {
   feedLoopWDT();
@@ -517,6 +560,7 @@ bool FileTransferServer::begin() {
   server->on("/delete", HTTP_POST, [this]() { handleDelete(); });
   server->onNotFound([this]() { handleNotFound(); });
 
+  pacer.begin();
   server->begin();
   running = true;
 
@@ -543,6 +587,7 @@ void FileTransferServer::stop() {
   // interrupted transfer is resumable across screen exits and reboots:
   // the next begin() for the same file picks up where this one stopped.
   closeUpload();
+  pacer.stop();
   if (mdnsStarted) {
     MDNS.end();
     mdnsStarted = false;
@@ -746,7 +791,8 @@ void FileTransferServer::handleDownload() const {
   }
 }
 
-std::string FileTransferServer::progressJson(const char* error) const {
+std::string FileTransferServer::progressJson(const char* error, const uint32_t retryMs) const {
+  const WritePacer::Profile& prof = pacer.profile();
   std::string out = "{\"id\":";
   out += std::to_string(upload.id);
   out += ",\"received\":";
@@ -754,7 +800,19 @@ std::string FileTransferServer::progressJson(const char* error) const {
   out += ",\"size\":";
   out += std::to_string(upload.size);
   out += ",\"chunk\":";
-  out += std::to_string(kClientChunkBytes);
+  out += std::to_string(prof.initChunk);
+  out += ",\"chunkMax\":";
+  out += std::to_string(prof.maxChunk);
+  out += ",\"level\":";
+  out += std::to_string(static_cast<unsigned>(pacer.level() + 1));
+  out += ",\"levels\":";
+  out += std::to_string(static_cast<unsigned>(pacer.levelCount()));
+  out += ",\"paceMs\":";
+  out += std::to_string(static_cast<unsigned>(pacer.responsePaceMs()));
+  if (retryMs > 0) {
+    out += ",\"retryMs\":";
+    out += std::to_string(retryMs);
+  }
   if (error) {
     out += ",\"error\":\"";
     appendJsonEscaped(out, error);
@@ -1035,6 +1093,12 @@ bool FileTransferServer::openUpload(const std::string& dest, uint64_t size, uint
 
 void FileTransferServer::handleUploadBegin() {
   server->sendHeader("Cache-Control", "no-store");
+  if (!Storage.ready()) {
+    pacer.requestRecovery();
+  }
+  if (pacer.needsBusAction()) {
+    applyPendingPacerAction();
+  }
   std::string dir;
   const String rawDir = server->hasArg("path") ? server->arg("path") : String("/");
   if (!normalizePath(rawDir.c_str(), &dir, true)) {
@@ -1187,6 +1251,9 @@ void FileTransferServer::handleUploadCommit() {
   appendJsonEscaped(body, lastCommittedName.c_str());
   body += "\"}";
   finishChunked(body);
+  if (pacer.needsSave()) {
+    applyPendingPacerAction();
+  }
   sdlog::flush();
 }
 
@@ -1225,10 +1292,10 @@ void FileTransferServer::handleUploadCancel() {
   server->send(200, "application/json", "{\"ok\":true}");
 }
 
-void FileTransferServer::failChunk(int status, const char* error) {
+void FileTransferServer::failChunk(int status, const char* error, const uint32_t retryMs) {
   chunk.accepting = false;
   chunk.status = status;
-  chunk.body = progressJson(error);
+  chunk.body = progressJson(error, retryMs);
 }
 
 void FileTransferServer::rollbackChunk() {
@@ -1239,11 +1306,53 @@ void FileTransferServer::rollbackChunk() {
   if (upload.file.seek64(upload.received)) {
     return;
   }
-  // The partial can no longer be trusted to end exactly at `received`, and
-  // appending to it would corrupt the file silently.
-  LOG_ERR("XFER", "Could not rewind %s to %llu, discarding", upload.partialPath.c_str(),
+  // Leave `.part` and `.part.meta` intact on the card so the browser can resume
+  // from the last synced checkpoint after the card recovers.
+  LOG_ERR("XFER", "Could not rewind %s to %llu, pausing session for recovery", upload.partialPath.c_str(),
           static_cast<unsigned long long>(upload.received));
-  discardUpload();
+  upload.file.close();
+  resetUpload();
+  pacer.requestRecovery();
+}
+
+void FileTransferServer::applyPendingPacerAction() {
+  if (!pacer.needsBusAction()) {
+    return;
+  }
+  // Saving the learned level alone does not need a remount or closing `.part`.
+  if (!pacer.needsRecovery() && !pacer.needsClockChange()) {
+    pacer.applyBusAction();
+    return;
+  }
+  const bool recovering = pacer.needsRecovery();
+  const bool hadUpload = upload.active;
+  if (hadUpload && upload.file) {
+    if (!recovering) {
+      if (!upload.file.sync()) {
+        LOG_ERR("XFER", "Pre-remount sync failed %s", upload.partialPath.c_str());
+      } else if (upload.received > upload.metaReceived) {
+        writeMeta();
+      }
+    }
+    upload.file.close();
+    upload.file = HalFile();
+  }
+  const bool mounted = pacer.applyBusAction();
+  if (!hadUpload) {
+    return;
+  }
+  if (!mounted) {
+    resetUpload();
+    return;
+  }
+  HalFile reopened = Storage.open(upload.partialPath.c_str(), O_RDWR);
+  if (reopened && !reopened.isDirectory() && reopened.validLength() >= upload.received &&
+      reopened.seek64(upload.received)) {
+    upload.file = std::move(reopened);
+    return;
+  }
+  LOG_ERR("XFER", "Reopen after remount failed for %s, resuming via begin", upload.partialPath.c_str());
+  resetUpload();
 }
 
 void FileTransferServer::chunkStart() {
@@ -1302,13 +1411,17 @@ void FileTransferServer::chunkStart() {
   }
   if (!upload.file.seek64(upload.received)) {
     LOG_ERR("XFER", "Seek to %llu failed", static_cast<unsigned long long>(upload.received));
-    failChunk(500, "seek failed");
+    pacer.onWriteFailed("seek failed", upload.received);
+    pacer.requestRecovery();
+    upload.file.close();
+    resetUpload();
+    failChunk(503, "seek failed", kRecoveryRetryMs);
     return;
   }
   chunk.declared = len;
   chunk.expectCrc = static_cast<uint32_t>(declaredCrc);
   chunk.crc = 0xFFFFFFFFu;
-  chunk.running = upload.residue;
+  chunk.retries = 0;
   chunk.written = 0;
   chunk.accepting = true;
 }
@@ -1323,16 +1436,23 @@ void FileTransferServer::chunkWrite(const uint8_t* data, size_t len) {
     failChunk(400, "body longer than declared");
     return;
   }
+  const WritePacer::Profile& prof = pacer.profile();
+  const size_t sliceMax = prof.sliceBytes;
+  const int maxAttempts = pacer.maxWriteAttempts();
+  const uint8_t sliceYieldMs = prof.sliceYieldMs;
+
   size_t off = 0;
   while (off < len) {
-    const size_t n = std::min(kSdWriteSlice, len - off);
+    const size_t n = std::min(sliceMax, len - off);
     const uint64_t at = upload.received + chunk.written;
     bool wrote = false;
-    for (int attempt = 0; attempt < kWriteAttempts; ++attempt) {
+    int attemptsUsed = 0;
+    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+      attemptsUsed = attempt;
       if (attempt > 0) {
         upload.file.clearWriteError();
         // Brief progressive backoff lets a Wi-Fi TX burst or SD flash erase
-        // settle instead of burning all 6 retries in a few milliseconds.
+        // settle instead of burning all retries in a few milliseconds.
         delay(15 * attempt);
         pumpNetwork();
         // A failed write can leave the cursor past `at` and still return 0.
@@ -1346,15 +1466,28 @@ void FileTransferServer::chunkWrite(const uint8_t* data, size_t len) {
       }
     }
     if (!wrote) {
-      LOG_ERR("XFER", "Card write failed at %llu", static_cast<unsigned long long>(at));
-      rollbackChunk();
-      failChunk(500, "card write failed");
+      LOG_ERR("XFER", "Card write failed at %llu (level=%u/%u slice=%u)", static_cast<unsigned long long>(at),
+              static_cast<unsigned>(pacer.level() + 1), static_cast<unsigned>(pacer.levelCount()),
+              static_cast<unsigned>(n));
+      pacer.onWriteFailed("card write failed", at);
+      if (pacer.needsRecovery()) {
+        chunk.accepting = false;
+        failChunk(503, "card recovering", kRecoveryRetryMs);
+      } else {
+        rollbackChunk();
+        failChunk(503, "card write failed", pacer.needsRecovery() ? kRecoveryRetryMs : kWriteErrorRetryMs);
+      }
       return;
     }
+    if (attemptsUsed > 0) {
+      ++chunk.retries;
+    }
     chunk.crc = crc32Feed(chunk.crc, data + off, n);
-    chunk.running = crc32Feed(chunk.running, data + off, n);
     chunk.written += n;
     off += n;
+    if (sliceYieldMs > 0) {
+      delay(sliceYieldMs);
+    }
     pumpNetwork();
   }
 }
@@ -1374,9 +1507,10 @@ void FileTransferServer::chunkEnd() {
     failChunk(500, "short body");
     return;
   }
-  if (crc32Finish(chunk.crc) != chunk.expectCrc) {
+  const uint32_t finishedChunkCrc = crc32Finish(chunk.crc);
+  if (finishedChunkCrc != chunk.expectCrc) {
     LOG_ERR("XFER", "Chunk checksum at %llu got=%08lx want=%08lx", static_cast<unsigned long long>(upload.received),
-            static_cast<unsigned long>(crc32Finish(chunk.crc)), static_cast<unsigned long>(chunk.expectCrc));
+            static_cast<unsigned long>(finishedChunkCrc), static_cast<unsigned long>(chunk.expectCrc));
     rollbackChunk();
     // The bytes were corrupted in flight. Resending this one chunk fixes it,
     // so this is not a session-level failure.
@@ -1385,31 +1519,37 @@ void FileTransferServer::chunkEnd() {
   }
   if (!upload.file.sync()) {
     LOG_ERR("XFER", "Sync failed at %llu", static_cast<unsigned long long>(upload.received));
+    pacer.onWriteFailed("sync failed", upload.received);
     rollbackChunk();
-    failChunk(500, "sync failed");
+    failChunk(503, "sync failed", pacer.needsRecovery() ? kRecoveryRetryMs : kWriteErrorRetryMs);
     return;
   }
   // Promoted only now: until the chunk passed, these bytes were not ours.
-  upload.residue = chunk.running;
+  const uint32_t combinedCrc = crc32Combine(crc32Finish(upload.residue), finishedChunkCrc, chunk.written);
+  upload.residue = combinedCrc ^ 0xFFFFFFFFu;
   upload.received += chunk.written;
   chunk.accepting = false;
   if (upload.received == upload.size || upload.received - upload.metaReceived >= kMetaStride) {
     writeMeta();
   }
+  pacer.onChunkAccepted(upload.received, chunk.written, chunk.retries);
   chunk.status = 200;
   chunk.body = progressJson(nullptr);
 }
 
 void FileTransferServer::chunkAbort() {
-  if (upload.active && upload.file) {
+  if (upload.active && upload.file && !pacer.needsRecovery()) {
     rollbackChunk();
-    writeMeta();
+    if (upload.active && upload.file) {
+      writeMeta();
+    }
   }
   const RadioSnap radio = radioSnap();
   LOG_ERR("XFER", "Chunk aborted: %s at %llu wifi=%d rssi=%d usb=%d heap=%u", upload.destPath.c_str(),
           static_cast<unsigned long long>(upload.received), radio.status, radio.rssi, radio.usb, radio.heap);
   chunk = Chunk();
   sdlog::setDeferred(false);
+  applyPendingPacerAction();
 }
 
 void FileTransferServer::sendChunkResponse() {
@@ -1424,6 +1564,7 @@ void FileTransferServer::sendChunkResponse() {
   chunk = Chunk();
   server->send(status, "application/json", body.c_str());
   sdlog::setDeferred(false);
+  applyPendingPacerAction();
 }
 
 void FileTransferServer::handleMkdir() const {

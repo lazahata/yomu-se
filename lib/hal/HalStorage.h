@@ -15,6 +15,10 @@ class HalStorage {
   HalStorage();
   bool begin();
   void shutdown();
+  // Re-initialize the card and filesystem. On SPI boards, `spiHz` (when > 0)
+  // updates the card clock before remounting; `powerCycle` cuts the SD rail
+  // first to clear a wedged card. Call only when no HalFile is open.
+  bool remount(uint32_t spiHz = 0, bool powerCycle = false);
   bool ready() const;
   std::vector<String> listFiles(const char* path = "/", int maxFiles = 200);
   // Read the entire file at `path` into a String. Returns empty string on failure.

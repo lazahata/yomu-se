@@ -5,6 +5,8 @@
 #include <memory>
 #include <string>
 
+#include "network/WritePacer.h"
+
 class WebServer;
 
 // HTTP-only (no WebSocket/WebDAV) file transfer server: serves a small static
@@ -42,9 +44,9 @@ class FileTransferServer {
   // from there instead of byte 0.
   //
   // The device holds no chunk buffer: HTTP_RAW_BUFLEN blocks are CRC'd and
-  // written straight to the card in kSdWriteSlice slices, yielding to the
-  // Wi-Fi task between SPI bursts on the single-core C3. Chunk size is
-  // therefore purely a client policy; begin() advertises one.
+  // written straight to the card in slices sized by WritePacer, yielding to
+  // the Wi-Fi task between SPI bursts on the single-core C3. Chunk size is
+  // adapted by the browser within the bounds advertised in each reply.
   struct Upload {
     HalFile file;
     std::string destPath;
@@ -81,17 +83,17 @@ class FileTransferServer {
     uint64_t declared = 0;
     uint64_t written = 0;
     uint32_t expectCrc = 0;
-    // CRC-32 residue over this chunk alone, checked against expectCrc.
+    // CRC-32 residue over this chunk alone, checked against expectCrc and
+    // combined into upload.residue once the chunk passes.
     uint32_t crc = 0xFFFFFFFFu;
-    // Copy of upload.residue advanced over this chunk. Promoted to
-    // upload.residue only once the chunk passes, so a rejected chunk
-    // cannot poison the whole-file checksum.
-    uint32_t running = 0xFFFFFFFFu;
+    // Count of slices in this chunk that needed at least one retry.
+    uint32_t retries = 0;
     // 0 until this request has an answer: set by the first rejection, or by
     // chunkEnd once the chunk is accepted.
     int status = 0;
     std::string body;
   } chunk;
+  WritePacer pacer;
 
   void handleRoot() const;
   void handleStatus() const;
@@ -124,14 +126,18 @@ class FileTransferServer {
   void chunkAbort();
   void sendChunkResponse();
   // Sets the status/body this request will answer with and stops accepting.
-  void failChunk(int status, const char* error);
+  void failChunk(int status, const char* error, uint32_t retryMs = 0);
   // Drop a half-written chunk: rewind the write cursor to `received` (keeping
-  // any preallocated extent) or discard the partial if seeking fails.
+  // any preallocated extent) or pause the session for recovery if seeking fails.
   void rollbackChunk();
+  // Apply any pending WritePacer recovery, SPI clock change, or profile save
+  // between requests, temporarily closing and reopening `upload.file` around
+  // a remount.
+  void applyPendingPacerAction();
 
-  // {"id":N,"received":N,"size":N,"chunk":N[,"error":"..."]} — every upload
-  // endpoint answers with this so the page can resync from any reply.
-  std::string progressJson(const char* error) const;
+  // {"id":N,"received":N,"size":N,"chunk":N,"chunkMax":N,"level":N,"levels":N,"paceMs":N[,...]}
+  // Every upload endpoint answers with this so the page stays in step with the device.
+  std::string progressJson(const char* error, uint32_t retryMs = 0) const;
 
   enum class VerifyResult : uint8_t { Ok, Mismatch, IoError };
   // Reads back `upload.partialPath` from the card and verifies its length and

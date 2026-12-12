@@ -265,7 +265,12 @@ let listGeneration = 0;
 const MAX_STALLED_ATTEMPTS = 20;
 const MAX_COMMIT_ATTEMPTS = 6;
 const MAX_UPLOAD_NAME_LEN = 241;
-const CHUNK_TIMEOUT_MS = 20000;
+const MIN_CHUNK_BYTES = 32 * 1024;
+const CHUNK_ALIGN_BYTES = 4096;
+const TARGET_CHUNK_SECS = 1.5;
+const MIN_TIMEOUT_MS = 10000;
+const DEFAULT_TIMEOUT_MS = 20000;
+const MAX_TIMEOUT_MS = 60000;
 const ICO_DIR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 012-2h5l2 2h7a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>';
 const ICO_FILE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z"/><path d="M14 3v5h5"/></svg>';
 
@@ -487,11 +492,11 @@ function postForm(url, fields) {
 
 // Resolves instead of rejecting: every outcome here is a retry decision, not
 // an exception. status 0 is a dropped connection, -1 is a user cancel.
-function postChunk(uploadId, offset, bytes, onProgress) {
+function postChunk(uploadId, offset, bytes, timeoutMs, onProgress) {
   return new Promise(resolve => {
     const xhr = new XMLHttpRequest();
     activeUpload = xhr;
-    xhr.timeout = CHUNK_TIMEOUT_MS;
+    xhr.timeout = timeoutMs;
     xhr.upload.onprogress = (e) => onProgress(e.loaded);
     const done = (status) => {
       if (activeUpload === xhr) activeUpload = null;
@@ -510,6 +515,18 @@ function postChunk(uploadId, offset, bytes, onProgress) {
     xhr.setRequestHeader("X-Up-Crc", String(crc32Bytes(bytes)));
     xhr.send(bytes);
   });
+}
+
+function clampChunk(bytes, maxChunk) {
+  const hi = Math.max(MIN_CHUNK_BYTES, Math.floor((maxChunk || MIN_CHUNK_BYTES) / CHUNK_ALIGN_BYTES) * CHUNK_ALIGN_BYTES);
+  const rounded = Math.round(bytes / CHUNK_ALIGN_BYTES) * CHUNK_ALIGN_BYTES;
+  return Math.max(MIN_CHUNK_BYTES, Math.min(hi, rounded));
+}
+
+function chunkTimeoutMs(bytesLen, bps) {
+  if (!bps || bps <= 0) return DEFAULT_TIMEOUT_MS;
+  const expectedMs = (bytesLen / bps) * 1000;
+  return Math.max(MIN_TIMEOUT_MS, Math.min(MAX_TIMEOUT_MS, Math.round(expectedMs * 4 + 5000)));
 }
 
 // The file is sent as a sequence of independent chunk POSTs. The device is
@@ -547,13 +564,18 @@ async function upload(file) {
 
   let sentBytes = 0;
   let startedAt = 0;
+  let ewmaBps = 0;
+  let cardLevel = 0;
+  let cardLevels = 0;
   const showProgress = (done) => {
     const pct = Math.min(100, Math.round((done / file.size) * 100));
     bar.style.width = pct + "%";
     const elapsed = (performance.now() - startedAt) / 1000;
-    const speed = elapsed > 0.5 ? sentBytes / elapsed : 0;
+    const avg = elapsed > 0.5 ? sentBytes / elapsed : 0;
+    const speed = ewmaBps || avg;
+    const lvl = cardLevel && cardLevels ? ("  ·  card " + cardLevel + "/" + cardLevels) : "";
     status("Uploading " + pct + "%  ·  " + formatSize(done) + " / " + formatSize(file.size) +
-           (speed ? "  ·  " + formatSize(speed) + "/s" : ""));
+           (speed ? "  ·  " + formatSize(speed) + "/s" : "") + lvl);
   };
 
   status("Checking file…");
@@ -607,7 +629,24 @@ async function upload(file) {
   let uploadId = opened.json.id;
   activeUploadId = uploadId;
   let received = opened.json.received || 0;
-  const chunkSize = opened.json.chunk || 262144;
+  let chunkMax = opened.json.chunkMax || Math.max(opened.json.chunk || 262144, 262144);
+  let chunkSize = clampChunk(opened.json.chunk || 262144, chunkMax);
+  let holdChunks = 0;
+  cardLevel = opened.json.level || 0;
+  cardLevels = opened.json.levels || 0;
+  const applyDeviceHints = (json, shrinkOnDemote) => {
+    if (!json) return;
+    if (json.chunkMax) chunkMax = json.chunkMax;
+    const prevLevel = cardLevel;
+    if (json.level) cardLevel = json.level;
+    if (json.levels) cardLevels = json.levels;
+    if (shrinkOnDemote && prevLevel && cardLevel && cardLevel < prevLevel) {
+      chunkSize = clampChunk(Math.min(chunkSize, json.chunk || chunkSize), chunkMax);
+      holdChunks = 3;
+    } else {
+      chunkSize = clampChunk(chunkSize, chunkMax);
+    }
+  };
   highWater = received;
   dropZone.querySelector(".drop-sub").textContent = received ? "resuming" : "sending to device";
   if (received) status("Resuming at " + Math.round((received / file.size) * 100) + "%");
@@ -628,18 +667,38 @@ async function upload(file) {
       if (!live()) return;
 
       const at = received;
-      const reply = await postChunk(uploadId, at, bytes, loaded => { if (live()) showProgress(at + loaded); });
+      const chunkStart = performance.now();
+      const timeoutMs = chunkTimeoutMs(bytes.length, ewmaBps);
+      const reply = await postChunk(uploadId, at, bytes, timeoutMs,
+        loaded => { if (live()) showProgress(at + loaded); });
       if (!live() || reply.status === -1) return;
 
       // `received` only ever moves forward, so this also guarantees the loop
       // makes progress instead of resending the same chunk against a device
       // that keeps answering 200.
       if (reply.status === 200 && reply.json && reply.json.received > at) {
+        const chunkSec = Math.max(0.05, (performance.now() - chunkStart) / 1000);
+        const advanced = reply.json.received - at;
+        const bps = advanced / chunkSec;
+        ewmaBps = ewmaBps ? (ewmaBps * 0.7 + bps * 0.3) : bps;
         sentBytes += reply.json.received - received;
         received = reply.json.received;
         stalled = 0;
         highWater = received;
+        const prevLevel = cardLevel;
+        applyDeviceHints(reply.json, true);
+        if (holdChunks > 0) {
+          holdChunks--;
+        } else if ((!prevLevel || cardLevel >= prevLevel) && advanced >= bytes.length) {
+          const target = clampChunk(ewmaBps * TARGET_CHUNK_SECS, chunkMax);
+          const bounded = Math.max(Math.floor(chunkSize / 2), Math.min(chunkSize * 2, target));
+          chunkSize = clampChunk(bounded, chunkMax);
+        }
         showProgress(received);
+        if (reply.json.paceMs > 0 && received < file.size) {
+          await sleep(reply.json.paceMs);
+          if (!live()) return;
+        }
         continue;
       }
       if (reply.status === 409 && reply.json && reply.json.error === "upload superseded") {
@@ -651,13 +710,38 @@ async function upload(file) {
         return;
       }
 
-      // 409 (offset moved), 422 (chunk arrived corrupted), 5xx, or a dropped
-      // connection. Re-ask the device where it is and send from there.
-      const resync = await resyncWithBackoff("Connection dropped, resuming…");
+      // Shrink chunk size on any write error, timeout, or drop and hold for 3 clean chunks.
+      applyDeviceHints(reply.json, false);
+      chunkSize = clampChunk(Math.floor(chunkSize / 2), chunkMax);
+      holdChunks = 3;
+      if (reply.status === 0) {
+        ewmaBps = ewmaBps * 0.5;
+      }
+
+      let resync = null;
+      if (reply.status === 503 && reply.json && reply.json.retryMs) {
+        status("Adjusting write speed…");
+        await sleep(reply.json.retryMs);
+        if (!live()) return;
+        const check = await begin();
+        if (!live()) return;
+        if (check.status === 200 && check.json && check.json.id) {
+          resync = check.json;
+        } else if (check.status >= 400 && check.status < 500) {
+          fail((check.json && check.json.error) || "Device would not accept that file");
+          return;
+        }
+      }
+      if (!resync) {
+        // 409 (offset moved), 422 (chunk arrived corrupted), 5xx, or a dropped
+        // connection. Re-ask the device where it is and send from there.
+        resync = await resyncWithBackoff("Connection dropped, resuming…");
+      }
       if (!resync) return;
       uploadId = resync.id;
       activeUploadId = uploadId;
       received = resync.received || 0;
+      applyDeviceHints(resync, false);
       // A chunk whose reply was lost still landed, so the device can be further
       // along than this attempt knew. Only a retry that moved nothing counts
       // against the budget; otherwise a slow card looks like a dead transfer.

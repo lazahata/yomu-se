@@ -1,5 +1,7 @@
 #include "HalStorage.h"
 
+#include <Arduino.h>
+#include <BoardConfig.h>
 #include <FS.h>  // need to be included before SdFat.h for compatibility with FS.h's File class
 #include <Logging.h>
 #include <Memory.h>
@@ -22,19 +24,18 @@ HalStorage::HalStorage() {
   assert(storageMutex != nullptr);
 }
 
-// begin() and ready() are only called from setup, no need to acquire mutex for them
-
-bool HalStorage::begin() { return SDCard.begin(); }
-
-bool HalStorage::ready() const { return SDCard.ready(); }
-
-// For the rest of the methods, we acquire the mutex to ensure thread safety
-
 class HalStorage::StorageLock {
  public:
   StorageLock() { xSemaphoreTakeRecursive(HalStorage::getInstance().storageMutex, portMAX_DELAY); }
   ~StorageLock() { xSemaphoreGiveRecursive(HalStorage::getInstance().storageMutex); }
 };
+
+bool HalStorage::begin() {
+  StorageLock lock;
+  return SDCard.begin();
+}
+
+bool HalStorage::ready() const { return SDCard.ready(); }
 
 #define HAL_STORAGE_WRAPPED_CALL(method, ...) \
   HalStorage::StorageLock lock;               \
@@ -43,6 +44,48 @@ class HalStorage::StorageLock {
 void HalStorage::shutdown() {
   StorageLock lock;
   SDCard.shutdown();
+}
+
+bool HalStorage::remount(const uint32_t spiHz, const bool powerCycle) {
+  StorageLock lock;
+#if FREEINK_SD_SDMMC
+  (void)spiHz;
+  (void)powerCycle;
+  SDCard.shutdown();
+  return SDCard.begin();
+#else
+  const auto cutRail = []() {
+    const auto& sd = BoardConfig::ACTIVE.sd;
+    if (sd.powerEnable < 0) {
+      return false;
+    }
+    if (sd.cs >= 0) {
+      pinMode(sd.cs, OUTPUT);
+      digitalWrite(sd.cs, LOW);
+    }
+    pinMode(sd.powerEnable, OUTPUT);
+    digitalWrite(sd.powerEnable, sd.powerActiveHigh ? LOW : HIGH);
+    delay(60);
+    if (sd.cs >= 0) {
+      digitalWrite(sd.cs, HIGH);
+    }
+    return true;
+  };
+
+  if (spiHz != 0) {
+    BoardConfig::ACTIVE.sd.spiHz = spiHz;
+  }
+  if (powerCycle) {
+    cutRail();
+  }
+  if (SDCard.begin()) {
+    return true;
+  }
+  if (!powerCycle && cutRail()) {
+    return SDCard.begin();
+  }
+  return false;
+#endif
 }
 
 std::vector<String> HalStorage::listFiles(const char* path, int maxFiles) {

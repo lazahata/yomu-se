@@ -73,9 +73,9 @@ void HalGPIO::begin() {
   if (BoardConfig::ACTIVE.displayController == BoardConfig::DisplayController::UC8279) {
     BoardConfig::selectDevice(BoardConfig::Board::XteinkX3Uc8279);
   }
-  // Shared with the panel, and Wi-Fi runs on this core. Even 20 MHz still hit
-  // sporadic SPI write errors during sustained Wi-Fi uploads on battery;
-  // 10 MHz (exact 80 MHz / 8 APB divider) keeps ~1 MB/s while stabilizing writes.
+  // Boot default for the shared display/SD SPI bus (exact 80 MHz / 8 APB
+  // divider). FileTransferServer's WritePacer may adjust this per card during
+  // uploads and restores it when stopping.
   BoardConfig::ACTIVE.sd.spiHz = 10000000;
   // C3 display bus. X4 Classic pins come from the board profile inside
   // display.begin(); claiming these GPIOs would steal its buttons and reset.
