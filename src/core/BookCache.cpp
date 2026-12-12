@@ -31,8 +31,11 @@ void removeFor(const char* bookPath) {
   auto drop = [&](const char* prefix) {
     snprintf(p, sizeof(p), "%s/%s_%08lx.bin", Settings::kDir, prefix, static_cast<unsigned long>(h));
     if (Storage.exists(p)) {
-      Storage.remove(p);
-      LOG_INF("CACHE", "Removed %s", p);
+      if (Storage.remove(p)) {
+        LOG_INF("CACHE", "Removed %s", p);
+      } else {
+        LOG_ERR("CACHE", "Failed to remove %s", p);
+      }
     }
   };
   drop("a");

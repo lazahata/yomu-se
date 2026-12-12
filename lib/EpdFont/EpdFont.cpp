@@ -102,16 +102,13 @@ static uint8_t lookupKernClass(const EpdKernClassEntry* entries, const uint16_t 
 }
 
 int8_t EpdFont::getKerning(const uint32_t leftCp, const uint32_t rightCp) const {
-  if (utf8IsCjkBreakable(leftCp) || utf8IsCjkBreakable(rightCp)) {
-    return 0;
-  }
-  if (!data->kernMatrix) {
+  if (!data || !data->kernMatrix || utf8IsCjkBreakable(leftCp) || utf8IsCjkBreakable(rightCp)) {
     return 0;
   }
   const uint8_t lc = lookupKernClass(data->kernLeftClasses, data->kernLeftEntryCount, leftCp);
-  if (lc == 0) return 0;
+  if (lc == 0 || lc > data->kernLeftClassCount) return 0;
   const uint8_t rc = lookupKernClass(data->kernRightClasses, data->kernRightEntryCount, rightCp);
-  if (rc == 0) return 0;
+  if (rc == 0 || rc > data->kernRightClassCount) return 0;
   return data->kernMatrix[(lc - 1) * data->kernRightClassCount + (rc - 1)];
 }
 
@@ -156,10 +153,11 @@ uint32_t EpdFont::applyLigatures(uint32_t cp, const char*& text) const {
 }
 
 const EpdGlyph* EpdFont::getGlyph(const uint32_t cp) const {
-  const int count = data->intervalCount;
+  if (!data) return nullptr;
+  const uint32_t count = data->intervalCount;
   if (count == 0 && !data->glyphMissHandler) return nullptr;
 
-  if (count > 0) {
+  if (count > 0 && data->intervals && data->glyph) {
     const EpdUnicodeInterval* intervals = data->intervals;
     const auto* end = intervals + count;
 
@@ -190,8 +188,9 @@ const EpdGlyph* EpdFont::getGlyph(const uint32_t cp) const {
 }
 
 bool EpdFont::hasCodepoint(const uint32_t cp) const {
-  const int count = data->intervalCount;
-  if (count > 0) {
+  if (!data) return false;
+  const uint32_t count = data->intervalCount;
+  if (count > 0 && data->intervals) {
     const EpdUnicodeInterval* intervals = data->intervals;
     const auto* end = intervals + count;
     const auto it = std::upper_bound(

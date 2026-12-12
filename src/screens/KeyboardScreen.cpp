@@ -16,8 +16,8 @@ constexpr const char* kLettersRow1 = "qwertyuiop";
 constexpr const char* kLettersRow2 = "asdfghjkl";
 constexpr const char* kLettersRow3 = "zxcvbnm";
 constexpr const char* kSymbolsRow1 = "!@#$%^&*()";
-constexpr const char* kSymbolsRow2 = "-_=+[]{}:";
-constexpr const char* kSymbolsRow3 = ";'\",./<>?";
+constexpr const char* kSymbolsRow2 = "-_=+[]{}:\\|";
+constexpr const char* kSymbolsRow3 = ";'\",./<>?`~";
 constexpr int kGridRows = 5;  // 4 character rows + 1 special-key row
 constexpr int kSpecialCols = 5;
 }  // namespace
@@ -120,29 +120,25 @@ void KeyboardScreen::loop() {
   }
 
   bool moved = false;
-  if (input.wasReleased(MappedInput::Button::Up)) {
-    selRow = (selRow + kGridRows - 1) % kGridRows;
+  const int vDelta = input.consumeVerticalDelta();
+  const int hDelta = input.consumeHorizontalDelta();
+  if (vDelta != 0) {
+    selRow = ((selRow + vDelta) % kGridRows + kGridRows) % kGridRows;
     selCol = std::min(selCol, rowLength(selRow) - 1);
     moved = true;
-  } else if (input.wasReleased(MappedInput::Button::Down)) {
-    selRow = (selRow + 1) % kGridRows;
-    selCol = std::min(selCol, rowLength(selRow) - 1);
-    moved = true;
-  } else if (input.wasReleased(MappedInput::Button::Left)) {
-    const int len = rowLength(selRow);
-    selCol = (selCol - 1 + len) % len;
-    moved = true;
-  } else if (input.wasReleased(MappedInput::Button::Right)) {
-    const int len = rowLength(selRow);
-    selCol = (selCol + 1) % len;
-    moved = true;
-  } else if (input.wasReleased(MappedInput::Button::Confirm)) {
-    activateKey();
-    return;
   }
-
+  if (hDelta != 0) {
+    const int len = rowLength(selRow);
+    selCol = ((selCol + hDelta) % len + len) % len;
+    moved = true;
+  }
   if (moved) {
     requestUpdate();
+    return;
+  }
+  if (input.wasReleased(MappedInput::Button::Confirm)) {
+    activateKey();
+    return;
   }
 }
 
@@ -158,8 +154,12 @@ void KeyboardScreen::render() {
   } else {
     snprintf(field, sizeof(field), "%s", text.c_str());
   }
-  gfx.fillRect(24, 40, gfx.width() - 48, gfx.lineHeight(FONT_UI) + 12, false);
-  gfx.drawText(FONT_UI, 32, 48, field[0] != '\0' ? field : "_");
+  const char* displayField = field[0] != '\0' ? field : "_";
+  const int maxFieldW = gfx.width() - 64;
+  while (*displayField != '\0' && displayField[1] != '\0' && gfx.textWidth(FONT_UI, displayField) > maxFieldW) {
+    ++displayField;
+  }
+  gfx.drawText(FONT_UI, 32, 48, displayField);
 
   const int gridTop = 40 + gfx.lineHeight(FONT_UI) + 28;
   const int rowH = (gfx.height() - gridTop - 16) / kGridRows;

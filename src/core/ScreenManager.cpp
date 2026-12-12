@@ -27,50 +27,62 @@ void ScreenManager::applyPending() {
   while (pendingAction != Pending::None) {
     input.resetPendingPageTaps();
 
-    if (pendingAction == Pending::Pop) {
-      if (current) {
-        current->onExit();
-        current.reset();
+    // Snapshot and clear before calling onExit()/onEnter()/onResume() so any
+    // transition queued inside a lifecycle hook is preserved and processed on
+    // the next iteration instead of being clobbered.
+    const Pending action = pendingAction;
+    int popLevels = pendingPopLevels;
+    std::unique_ptr<Screen> next = std::move(pending);
+    pendingAction = Pending::None;
+    pendingPopLevels = 1;
+
+    if (action == Pending::Pop) {
+      while (popLevels > 0) {
+        if (current) {
+          current->onExit();
+          current.reset();
+        }
+        if (pendingAction != Pending::None) {
+          break;
+        }
+        if (stack.empty()) {
+          goHome();
+          break;
+        }
+        current = std::move(stack.back());
+        stack.pop_back();
+        --popLevels;
       }
-      if (stack.empty()) {
-        pendingAction = Pending::None;
-        pendingPopLevels = 1;
-        goHome();
-        continue;
-      }
-      current = std::move(stack.back());
-      stack.pop_back();
-      if (--pendingPopLevels > 0) {
-        continue;  // more levels queued; keep popping without resuming yet
-      }
-      pendingAction = Pending::None;
-      pendingPopLevels = 1;
-      if (current) {
+      if (pendingAction == Pending::None && current) {
         current->onResume();
+        dirty = true;
       }
-      dirty = true;
       continue;
     }
 
-    if (!pending) {
-      pendingAction = Pending::None;
+    if (!next) {
       continue;
     }
 
-    if (pendingAction == Pending::Replace) {
+    if (action == Pending::Replace) {
       if (current) {
         current->onExit();
         current.reset();
       }
-      stack.clear();
-    } else if (pendingAction == Pending::Push) {
+      while (!stack.empty()) {
+        std::unique_ptr<Screen> stacked = std::move(stack.back());
+        stack.pop_back();
+        if (stacked) {
+          stacked->onExit();
+        }
+      }
+    } else if (action == Pending::Push) {
       if (current) {
         stack.push_back(std::move(current));
       }
     }
 
-    current = std::move(pending);
-    pendingAction = Pending::None;
+    current = std::move(next);
     if (current) {
       current->onEnter();
     }
@@ -85,13 +97,13 @@ void ScreenManager::loop() {
   }
   applyPending();
   if (dirty && current) {
+    dirty = false;
     HalPowerManager::Lock powerLock;
     const uint32_t t0 = millis();
     current->render();
     // Includes drawing and the panel refresh. Subtract the PERF panel/base/gray
     // lines printed inside render() to see CPU time alone.
     LOG_INF("PERF", "ui %s %lums", current->name, static_cast<unsigned long>(millis() - t0));
-    dirty = false;
   }
 }
 
@@ -106,6 +118,7 @@ void ScreenManager::push(std::unique_ptr<Screen> screen) {
 }
 
 void ScreenManager::pop(const int levels) {
+  pending.reset();
   pendingPopLevels = levels > 1 ? levels : 1;
   pendingAction = Pending::Pop;
 }
@@ -156,17 +169,18 @@ bool ScreenManager::goToSettings() {
   return true;
 }
 
-void ScreenManager::goToFirmwareUpdate(const bool recovery) {
+bool ScreenManager::goToFirmwareUpdate(const bool recovery) {
   LOG_INF("SCR", "Firmware picker recovery=%d", recovery ? 1 : 0);
   auto browser = makeScreen<BrowserScreen>(gfx, input, "firmware", "/", BrowserScreen::Mode::Firmware);
   if (!browser) {
-    return;
+    return false;
   }
   if (recovery) {
     replace(std::move(browser));
   } else {
     push(std::move(browser));
   }
+  return true;
 }
 
 bool ScreenManager::goToWifiFileTransfer() {
@@ -179,9 +193,9 @@ bool ScreenManager::goToWifiFileTransfer() {
   return true;
 }
 
-void ScreenManager::showMessage(const char* text) {
+void ScreenManager::showMessage(const char* text, const bool rebootOnDismiss) {
   LOG_INF("SCR", "Message: %s", text ? text : "");
-  auto message = makeScreen<MessageScreen>(gfx, input, "message", text);
+  auto message = makeScreen<MessageScreen>(gfx, input, "message", text, rebootOnDismiss);
   if (message) {
     replace(std::move(message));
   }

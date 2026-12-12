@@ -14,11 +14,12 @@ void Settings::load() {
     LOG_INF("SET", "No settings file, using defaults");
     return;
   }
-  const size_t n = static_cast<size_t>(f.read(reinterpret_cast<uint8_t*>(&loaded), sizeof(loaded)));
-  if (n < 10 || loaded.magic != MAGIC || loaded.version < kMinVersion || loaded.version > VERSION) {
-    LOG_ERR("SET", "Ignoring settings file (n=%u magic=0x%08lX ver=%u, need %u/0x%08lX/%u-%u)",
-            static_cast<unsigned>(n), static_cast<unsigned long>(loaded.magic), loaded.version,
-            static_cast<unsigned>(sizeof(loaded)), static_cast<unsigned long>(MAGIC), kMinVersion, VERSION);
+  const int rawRead = f.read(reinterpret_cast<uint8_t*>(&loaded), sizeof(loaded));
+  if (rawRead < 10 || loaded.magic != MAGIC || loaded.version < kMinVersion || loaded.version > VERSION ||
+      (loaded.version == VERSION && static_cast<size_t>(rawRead) != sizeof(loaded))) {
+    LOG_ERR("SET", "Ignoring settings file (n=%d magic=0x%08lX ver=%u, need %u/0x%08lX/%u-%u)", rawRead,
+            static_cast<unsigned long>(loaded.magic), loaded.version, static_cast<unsigned>(sizeof(loaded)),
+            static_cast<unsigned long>(MAGIC), kMinVersion, VERSION);
     return;
   }
   if (loaded.version < 4) {
@@ -52,6 +53,9 @@ void Settings::load() {
       trueSleepMinutes != kSleep15Min) {
     trueSleepMinutes = kSleep15Min;
   }
+  if (refreshEveryNPages == 0 || refreshEveryNPages > 50) {
+    refreshEveryNPages = 5;
+  }
   if (clockUtcOffsetQ > 104) {
     clockUtcOffsetQ = 48;
   }
@@ -66,14 +70,24 @@ void Settings::load() {
 
 bool Settings::save() const {
   Storage.ensureDirectoryExists(kDir);
-  HalFile f;
-  if (!Storage.openFileForWrite("SET", kPath, f)) {
-    LOG_ERR("SET", "Could not write %s", kPath);
+  constexpr const char* kTmpPath = "/.yomu/settings.bin.tmp";
+  HalFile f = Storage.open(kTmpPath, O_WRONLY | O_CREAT | O_TRUNC);
+  if (!f) {
+    LOG_ERR("SET", "Could not write %s", kTmpPath);
     return false;
   }
   const size_t n = f.write(this, sizeof(*this));
-  if (n != sizeof(*this)) {
+  const bool flushed = n == sizeof(*this) && f.sync() && f.close();
+  f = HalFile();
+  if (!flushed) {
+    Storage.remove(kTmpPath);
     LOG_ERR("SET", "Short settings write (%u of %u)", static_cast<unsigned>(n), static_cast<unsigned>(sizeof(*this)));
+    return false;
+  }
+  Storage.remove(kPath);
+  if (!Storage.rename(kTmpPath, kPath)) {
+    Storage.remove(kTmpPath);
+    LOG_ERR("SET", "Could not replace %s", kPath);
     return false;
   }
   LOG_DBG("SET", "Saved gyroOff=%u sleep=%u refresh=%u night=%u tilt=%u lang=%u last='%s'", gyroAutoOffSeconds,

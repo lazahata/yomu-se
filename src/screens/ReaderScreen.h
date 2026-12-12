@@ -5,7 +5,7 @@
 #include "core/Screen.h"
 
 class ReaderScreen final : public Screen {
-  char bookPath[256]{};
+  char bookPath[512]{};
   XtchBook xtch;
   uint32_t page = 0;
   int pagesUntilFull = 0;

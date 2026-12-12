@@ -2,6 +2,7 @@
 
 #include <FS.h>  // need to be included before SdFat.h for compatibility with FS.h's File class
 #include <Logging.h>
+#include <Memory.h>
 #include <SDCardManager.h>
 
 #include <cassert>
@@ -38,6 +39,11 @@ class HalStorage::StorageLock {
 #define HAL_STORAGE_WRAPPED_CALL(method, ...) \
   HalStorage::StorageLock lock;               \
   return SDCard.method(__VA_ARGS__);
+
+void HalStorage::shutdown() {
+  StorageLock lock;
+  SDCard.shutdown();
+}
 
 std::vector<String> HalStorage::listFiles(const char* path, int maxFiles) {
   HAL_STORAGE_WRAPPED_CALL(listFiles, path, maxFiles);
@@ -83,7 +89,16 @@ HalFile& HalFile::operator=(HalFile&&) = default;
 
 HalFile HalStorage::open(const char* path, const oflag_t oflag) {
   StorageLock lock;  // ensure thread safety for the duration of this function
-  return HalFile(std::make_unique<HalFile::Impl>(SDCard.open(path, oflag)));
+  FsFile fsFile = SDCard.open(path, oflag);
+  if (!fsFile.isOpen()) {
+    return HalFile();
+  }
+  auto impl = makeUniqueNoThrow<HalFile::Impl>(std::move(fsFile));
+  if (!impl) {
+    fsFile.close();
+    return HalFile();
+  }
+  return HalFile(std::move(impl));
 }
 
 bool HalStorage::mkdir(const char* path, const bool pFlag) { HAL_STORAGE_WRAPPED_CALL(mkdir, path, pFlag); }
@@ -100,9 +115,18 @@ bool HalStorage::rmdir(const char* path) { HAL_STORAGE_WRAPPED_CALL(rmdir, path)
 bool HalStorage::openFileForRead(const char* moduleName, const char* path, HalFile& file) {
   StorageLock lock;  // ensure thread safety for the duration of this function
   FsFile fsFile;
-  bool ok = SDCard.openFileForRead(moduleName, path, fsFile);
-  file = HalFile(std::make_unique<HalFile::Impl>(std::move(fsFile)));
-  return ok;
+  if (!SDCard.openFileForRead(moduleName, path, fsFile) || !fsFile.isOpen()) {
+    file = HalFile();
+    return false;
+  }
+  auto impl = makeUniqueNoThrow<HalFile::Impl>(std::move(fsFile));
+  if (!impl) {
+    fsFile.close();
+    file = HalFile();
+    return false;
+  }
+  file = HalFile(std::move(impl));
+  return true;
 }
 
 bool HalStorage::openFileForRead(const char* moduleName, const std::string& path, HalFile& file) {
@@ -116,9 +140,18 @@ bool HalStorage::openFileForRead(const char* moduleName, const String& path, Hal
 bool HalStorage::openFileForWrite(const char* moduleName, const char* path, HalFile& file) {
   StorageLock lock;  // ensure thread safety for the duration of this function
   FsFile fsFile;
-  bool ok = SDCard.openFileForWrite(moduleName, path, fsFile);
-  file = HalFile(std::make_unique<HalFile::Impl>(std::move(fsFile)));
-  return ok;
+  if (!SDCard.openFileForWrite(moduleName, path, fsFile) || !fsFile.isOpen()) {
+    file = HalFile();
+    return false;
+  }
+  auto impl = makeUniqueNoThrow<HalFile::Impl>(std::move(fsFile));
+  if (!impl) {
+    fsFile.close();
+    file = HalFile();
+    return false;
+  }
+  file = HalFile(std::move(impl));
+  return true;
 }
 
 bool HalStorage::openFileForWrite(const char* moduleName, const std::string& path, HalFile& file) {
@@ -135,39 +168,48 @@ bool HalStorage::removeDir(const char* path) { HAL_STORAGE_WRAPPED_CALL(removeDi
 // Allow doing file operations while ensuring thread safety via HalStorage's mutex.
 // Please keep the list below in sync with the HalFile.h header
 
-#define HAL_FILE_WRAPPED_CALL(method, ...) \
-  HalStorage::StorageLock lock;            \
-  assert(impl != nullptr);                 \
+#define HAL_FILE_WRAPPED_CALL(fallback, method, ...) \
+  if (impl == nullptr) {                             \
+    return fallback;                                 \
+  }                                                  \
+  HalStorage::StorageLock lock;                      \
   return impl->file.method(__VA_ARGS__);
 
-#define HAL_FILE_FORWARD_CALL(method, ...) \
-  assert(impl != nullptr);                 \
+#define HAL_FILE_FORWARD_CALL(fallback, method, ...) \
+  if (impl == nullptr) {                             \
+    return fallback;                                 \
+  }                                                  \
   return impl->file.method(__VA_ARGS__);
 
-void HalFile::flush() { HAL_FILE_WRAPPED_CALL(flush, ); }
-size_t HalFile::getName(char* name, size_t len) { HAL_FILE_WRAPPED_CALL(getName, name, len); }
-size_t HalFile::size() { HAL_FILE_FORWARD_CALL(size, ); }              // already thread-safe, no need to wrap
-size_t HalFile::fileSize() { HAL_FILE_FORWARD_CALL(fileSize, ); }      // already thread-safe, no need to wrap
-uint64_t HalFile::fileSize64() { HAL_FILE_FORWARD_CALL(fileSize, ); }  // already thread-safe, no need to wrap
-uint64_t HalFile::validLength() const {
-  if (!impl) {
-    return 0;
+void HalFile::flush() {
+  if (impl == nullptr) {
+    return;
   }
-  HAL_FILE_WRAPPED_CALL(validLength, );
-}
-bool HalFile::sync() { HAL_FILE_WRAPPED_CALL(sync, ); }
-bool HalFile::seek(size_t pos) { HAL_FILE_WRAPPED_CALL(seekSet, pos); }
-bool HalFile::seek64(uint64_t pos) { HAL_FILE_WRAPPED_CALL(seekSet, pos); }
-bool HalFile::probeContiguous() {
   HalStorage::StorageLock lock;
-  assert(impl != nullptr);
+  impl->file.flush();
+}
+size_t HalFile::getName(char* name, size_t len) { HAL_FILE_WRAPPED_CALL(0, getName, name, len); }
+size_t HalFile::size() { HAL_FILE_FORWARD_CALL(0, size, ); }              // already thread-safe, no need to wrap
+size_t HalFile::fileSize() { HAL_FILE_FORWARD_CALL(0, fileSize, ); }      // already thread-safe, no need to wrap
+uint64_t HalFile::fileSize64() { HAL_FILE_FORWARD_CALL(0, fileSize, ); }  // already thread-safe, no need to wrap
+uint64_t HalFile::validLength() const { HAL_FILE_WRAPPED_CALL(0, validLength, ); }
+bool HalFile::sync() { HAL_FILE_WRAPPED_CALL(false, sync, ); }
+bool HalFile::seek(size_t pos) { HAL_FILE_WRAPPED_CALL(false, seekSet, pos); }
+bool HalFile::seek64(uint64_t pos) { HAL_FILE_WRAPPED_CALL(false, seekSet, pos); }
+bool HalFile::probeContiguous() {
+  if (impl == nullptr) {
+    return false;
+  }
+  HalStorage::StorageLock lock;
   uint32_t bgn = 0;
   uint32_t end = 0;
   return impl->file.contiguousRange(&bgn, &end);
 }
 bool HalFile::getPos(uint64_t* position, uint32_t* cluster) {
+  if (impl == nullptr || !position || !cluster) {
+    return false;
+  }
   HalStorage::StorageLock lock;
-  assert(impl != nullptr && position && cluster);
   fspos_t pos{};
   impl->file.fgetpos(&pos);
   *position = pos.position;
@@ -175,37 +217,58 @@ bool HalFile::getPos(uint64_t* position, uint32_t* cluster) {
   return pos.cluster != 0;
 }
 void HalFile::setPos(const uint64_t position, const uint32_t cluster) {
+  if (impl == nullptr) {
+    return;
+  }
   HalStorage::StorageLock lock;
-  assert(impl != nullptr);
   fspos_t pos;
   pos.position = position;
   pos.cluster = cluster;
   impl->file.fsetpos(&pos);
 }
-bool HalFile::seekCur(int64_t offset) { HAL_FILE_WRAPPED_CALL(seekCur, offset); }
-bool HalFile::seekSet(size_t offset) { HAL_FILE_WRAPPED_CALL(seekSet, offset); }
-bool HalFile::preAllocate(uint64_t length) { HAL_FILE_WRAPPED_CALL(preAllocate, length); }
-bool HalFile::truncate(uint64_t length) { HAL_FILE_WRAPPED_CALL(truncate, length); }
-int HalFile::available() const { HAL_FILE_WRAPPED_CALL(available, ); }
-size_t HalFile::position() const { HAL_FILE_WRAPPED_CALL(position, ); }
-int HalFile::read(void* buf, size_t count) { HAL_FILE_WRAPPED_CALL(read, buf, count); }
-int HalFile::read() { HAL_FILE_WRAPPED_CALL(read, ); }
-size_t HalFile::write(const uint8_t* buf, size_t count) { HAL_FILE_WRAPPED_CALL(write, buf, count); }
-size_t HalFile::write(const void* buf, size_t count) { HAL_FILE_WRAPPED_CALL(write, buf, count); }
-size_t HalFile::write(uint8_t b) { HAL_FILE_WRAPPED_CALL(write, b); }
-bool HalFile::rename(const char* newPath) { HAL_FILE_WRAPPED_CALL(rename, newPath); }
-bool HalFile::isDirectory() const { HAL_FILE_FORWARD_CALL(isDirectory, ); }  // already thread-safe, no need to wrap
-void HalFile::rewindDirectory() { HAL_FILE_WRAPPED_CALL(rewindDirectory, ); }
-bool HalFile::close() {
+bool HalFile::seekCur(int64_t offset) { HAL_FILE_WRAPPED_CALL(false, seekCur, offset); }
+bool HalFile::seekSet(size_t offset) { HAL_FILE_WRAPPED_CALL(false, seekSet, offset); }
+bool HalFile::preAllocate(uint64_t length) { HAL_FILE_WRAPPED_CALL(false, preAllocate, length); }
+bool HalFile::truncate(uint64_t length) { HAL_FILE_WRAPPED_CALL(false, truncate, length); }
+int HalFile::available() const { HAL_FILE_WRAPPED_CALL(0, available, ); }
+size_t HalFile::position() const { HAL_FILE_WRAPPED_CALL(0, position, ); }
+int HalFile::read(void* buf, size_t count) { HAL_FILE_WRAPPED_CALL(-1, read, buf, count); }
+int HalFile::read() { HAL_FILE_WRAPPED_CALL(-1, read, ); }
+size_t HalFile::write(const uint8_t* buf, size_t count) { HAL_FILE_WRAPPED_CALL(0, write, buf, count); }
+size_t HalFile::write(const void* buf, size_t count) { HAL_FILE_WRAPPED_CALL(0, write, buf, count); }
+size_t HalFile::write(uint8_t b) { HAL_FILE_WRAPPED_CALL(0, write, b); }
+bool HalFile::rename(const char* newPath) { HAL_FILE_WRAPPED_CALL(false, rename, newPath); }
+bool HalFile::isDirectory() const { HAL_FILE_FORWARD_CALL(false, isDirectory, ); }  // already thread-safe, no need to wrap
+void HalFile::rewindDirectory() {
   if (impl == nullptr) {
-    return true;
+    return;
   }
-  HAL_FILE_WRAPPED_CALL(close, );
+  HalStorage::StorageLock lock;
+  impl->file.rewindDirectory();
+}
+bool HalFile::close() { HAL_FILE_WRAPPED_CALL(true, close, ); }
+void HalFile::clearWriteError() {
+  if (impl == nullptr) {
+    return;
+  }
+  HalStorage::StorageLock lock;
+  impl->file.clearWriteError();
 }
 HalFile HalFile::openNextFile() {
+  if (impl == nullptr) {
+    return HalFile();
+  }
   HalStorage::StorageLock lock;
-  assert(impl != nullptr);
-  return HalFile(std::make_unique<Impl>(impl->file.openNextFile()));
+  FsFile next = impl->file.openNextFile();
+  if (!next.isOpen()) {
+    return HalFile();
+  }
+  auto nextImpl = makeUniqueNoThrow<Impl>(std::move(next));
+  if (!nextImpl) {
+    next.close();
+    return HalFile();
+  }
+  return HalFile(std::move(nextImpl));
 }
 bool HalFile::isOpen() const { return impl != nullptr && impl->file.isOpen(); }  // already thread-safe, no need to wrap
 HalFile::operator bool() const { return isOpen(); }

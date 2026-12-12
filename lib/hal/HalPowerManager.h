@@ -18,11 +18,11 @@ class HalPowerManager {
   bool isLowPower = false;
 
   mutable int _batteryCachedPercent = 0;         // Last read battery percentage (0-100)
+  mutable bool _batteryHasSample = false;
   mutable unsigned long _batteryLastPollMs = 0;  // Timestamp of last battery read in milliseconds
 
-  enum LockMode { None, NormalSpeed };
-  LockMode currentLockMode = None;
-  SemaphoreHandle_t modeMutex = nullptr;  // Protect access to currentLockMode
+  uint32_t lockCount = 0;
+  SemaphoreHandle_t modeMutex = nullptr;  // Protects lockCount and CPU frequency transitions
 
  public:
 #if BOARD_HAS_PSRAM

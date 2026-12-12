@@ -4,7 +4,7 @@
 #include "core/SdUpdate.h"
 
 class UpdateScreen final : public Screen {
-  char firmwarePath[256]{};
+  char firmwarePath[512]{};
   sdUpdate::Check check{};
   enum class State { Confirm, Updating, Failed } state = State::Confirm;
   bool started = false;

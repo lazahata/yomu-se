@@ -2,7 +2,10 @@
 
 #include <BoardConfig.h>
 #include <esp_rom_sys.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
 
+#include <algorithm>
 #include <string>
 
 #define MAX_ENTRY_LEN 256
@@ -20,10 +23,12 @@ RTC_NOINIT_ATTR uint32_t rtcLogMagic;
 static constexpr uint32_t LOG_RTC_MAGIC = 0xDEADBEEF;
 
 static LogSinkFn logSink = nullptr;
+static portMUX_TYPE logMux = portMUX_INITIALIZER_UNLOCKED;
 
 void setLogSink(LogSinkFn fn) { logSink = fn; }
 
 void addToLogRingBuffer(const char* message) {
+  portENTER_CRITICAL(&logMux);
   // Add the message to the ring buffer, overwriting old messages if necessary.
   // If the magic is wrong or logHead is out of range (RTC_NOINIT_ATTR garbage
   // on cold boot), clear the entire buffer so subsequent reads are safe.
@@ -35,6 +40,7 @@ void addToLogRingBuffer(const char* message) {
   strncpy(logMessages[logHead], message, MAX_ENTRY_LEN - 1);
   logMessages[logHead][MAX_ENTRY_LEN - 1] = '\0';
   logHead = (logHead + 1) % MAX_LOG_LINES;
+  portEXIT_CRITICAL(&logMux);
 }
 
 // Since logging can take a large amount of flash, we want to make the format string as short as possible.
@@ -54,8 +60,8 @@ void logPrintf(const char* level, const char* origin, const char* format, ...) {
       va_end(args);
       return;
     }
-    // clamp c to be in buffer range
-    c += std::min(len, MAX_ENTRY_LEN);
+    // clamp c to stay within buf[0 .. MAX_ENTRY_LEN-1]
+    c += std::min(len, MAX_ENTRY_LEN - 1);
   }
   // add the user message
   {
@@ -84,38 +90,43 @@ void logPrintf(const char* level, const char* origin, const char* format, ...) {
 }
 
 std::string getLastLogs() {
-  if (rtcLogMagic != LOG_RTC_MAGIC) {
-    return {};
-  }
   std::string output;
+  output.reserve(1024);
+  char line[MAX_ENTRY_LEN];
   for (size_t i = 0; i < MAX_LOG_LINES; i++) {
-    size_t idx = (logHead + i) % MAX_LOG_LINES;
-    if (logMessages[idx][0] != '\0') {
-      const size_t len = strnlen(logMessages[idx], MAX_ENTRY_LEN);
-      output.append(logMessages[idx], len);
+    size_t len = 0;
+    portENTER_CRITICAL(&logMux);
+    if (rtcLogMagic == LOG_RTC_MAGIC && logHead < MAX_LOG_LINES) {
+      const size_t idx = (logHead + i) % MAX_LOG_LINES;
+      if (logMessages[idx][0] != '\0') {
+        len = strnlen(logMessages[idx], MAX_ENTRY_LEN);
+        memcpy(line, logMessages[idx], len);
+      }
+    }
+    portEXIT_CRITICAL(&logMux);
+    if (len > 0) {
+      output.append(line, len);
     }
   }
   return output;
 }
 
-// Checks whether the RTC log state is consistent: rtcLogMagic must equal
-// LOG_RTC_MAGIC and logHead must be in 0..MAX_LOG_LINES-1. Returns true if
-// corruption is detected, in which case rtcLogMagic is still invalid and
-// logMessages may contain garbage. Callers (e.g. HalSystem::begin on the
-// panic-reboot path) must call clearLastLogs() after a true result to fully
-// reinitialize the ring buffer and stamp the magic before getLastLogs() is used.
 bool sanitizeLogHead() {
-  if (rtcLogMagic != LOG_RTC_MAGIC || logHead >= MAX_LOG_LINES) {
+  portENTER_CRITICAL(&logMux);
+  const bool corrupt = rtcLogMagic != LOG_RTC_MAGIC || logHead >= MAX_LOG_LINES;
+  if (corrupt) {
     logHead = 0;
-    return true;
   }
-  return false;
+  portEXIT_CRITICAL(&logMux);
+  return corrupt;
 }
 
 void clearLastLogs() {
+  portENTER_CRITICAL(&logMux);
   for (size_t i = 0; i < MAX_LOG_LINES; i++) {
     logMessages[i][0] = '\0';
   }
   logHead = 0;
   rtcLogMagic = LOG_RTC_MAGIC;
+  portEXIT_CRITICAL(&logMux);
 }

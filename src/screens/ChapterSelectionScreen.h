@@ -10,7 +10,7 @@ class ReaderScreen;
 
 class ChapterSelectionScreen final : public Screen {
   ReaderScreen& reader;
-  std::vector<xtch::ChapterInfo> chapters;
+  const std::vector<xtch::ChapterInfo>& chapters;
   uint32_t currentPage;
   uint16_t pageCount;
   int index = 0;

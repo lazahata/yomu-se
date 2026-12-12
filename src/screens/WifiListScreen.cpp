@@ -52,6 +52,9 @@ bool WifiListScreen::promptPassword() {
 void WifiListScreen::showNetworkList() {
   autoConnecting = false;
   usedSavedPassword = false;
+  if (state != State::NetworkList) {
+    requestCleanRefresh();
+  }
   state = State::NetworkList;
   requestUpdate();
 }
@@ -122,6 +125,9 @@ void WifiListScreen::startConnecting(const char* password) {
   const unsigned long timeout =
       autoConnecting ? WifiManager::kAutoConnectTimeoutMs : WifiManager::kConnectTimeoutMs;
   wifiManager.connect(pendingSsid.c_str(), password, timeout);
+  if (state != State::Connecting) {
+    requestCleanRefresh();
+  }
   state = State::Connecting;
   requestUpdate();
 }
@@ -142,6 +148,7 @@ void WifiListScreen::onConnectFailed() {
     state = State::Failed;
   }
   autoConnecting = false;
+  requestCleanRefresh();
   requestUpdate();
 }
 
@@ -150,6 +157,13 @@ void WifiListScreen::goToFileTransfer() {
     wifiCredentials.addOrUpdate(pendingSsid.c_str(), enteredPassword.c_str());
   }
   wifiCredentials.setLastConnected(pendingSsid.c_str());
+
+  // Release scan results and password before allocating the HTTP server.
+  // FileTransferScreen::onExit() always reboots, so WifiListScreen never resumes.
+  std::vector<WifiManager::Network>().swap(networks);
+  std::fill(enteredPassword.begin(), enteredPassword.end(), '\0');
+  enteredPassword.clear();
+  enteredPassword.shrink_to_fit();
 
   auto transfer = makeUniqueNoThrow<FileTransferScreen>(gfx, input, pendingSsid);
   if (!transfer) {
@@ -164,9 +178,11 @@ void WifiListScreen::goToFileTransfer() {
 }
 
 void WifiListScreen::loop() {
-  if (state != State::Failed && state != State::ClearPassword && input.wasReleased(MappedInput::Button::Back)) {
-    finish();
-    return;
+  if (state == State::Scanning || state == State::NetworkList) {
+    if (input.wasReleased(MappedInput::Button::Back)) {
+      finish();
+      return;
+    }
   }
 
   switch (state) {
@@ -201,7 +217,8 @@ void WifiListScreen::loop() {
       return;
     }
     case State::Connecting:
-      if (autoConnecting && input.wasReleased(MappedInput::Button::Confirm)) {
+      if (input.wasReleased(MappedInput::Button::Back) ||
+          (autoConnecting && input.wasReleased(MappedInput::Button::Confirm))) {
         wifiManager.abortConnect();
         skipAutoJoin = true;
         showNetworkList();
@@ -283,10 +300,10 @@ void WifiListScreen::render() {
       gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 20, uiText::confirmRetry);
       break;
     case State::ClearPassword:
-      gfx.drawCenteredText(FONT_UI_BOLD, gfx.height() / 2 - 48, uiText::connectionFailed);
-      gfx.drawCenteredText(FONT_UI, gfx.height() / 2 - 12, pendingSsid.c_str());
-      gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 28, uiText::confirmClearPassword);
-      gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 56, uiText::backToKeepPassword);
+      gfx.drawCenteredText(FONT_UI_BOLD, gfx.height() / 2 - 52, uiText::connectionFailed);
+      gfx.drawCenteredText(FONT_UI, gfx.height() / 2 - 14, pendingSsid.c_str());
+      gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 24, uiText::confirmClearPassword);
+      gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 64, uiText::backToKeepPassword);
       break;
   }
 

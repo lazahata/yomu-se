@@ -20,7 +20,11 @@ void HalTiltSensor::begin() {
     // begin() leaves the sensors sampling; stand them by until tilt page turn
     // actually wakes them, so a disabled IMU doesn't drain the battery.
     if (!_sdkImu.sleep()) {
+      _isAwake = true;
+      _lastRetryMs = millis();
       LOG_ERR("GYR", "IMU standby failed");
+    } else {
+      _isAwake = false;
     }
     LOG_INF("GYR", "SDK IMU initialized");
     return;
@@ -34,13 +38,15 @@ bool HalTiltSensor::wake() {
   }
 
   if (!_sdkImu.wake()) {
+    _lastRetryMs = millis();
     LOG_ERR("GYR", "IMU wake failed");
     return false;
   }
 
-  _lastPollMs = millis();
-  _lastTiltMs = millis();
-  _wakeMs = millis();
+  const unsigned long now = millis();
+  _lastPollMs = now;
+  _wakeMs = now;
+  _hasTilted = false;
   _isAwake = true;
   return true;
 }
@@ -51,6 +57,7 @@ bool HalTiltSensor::deepSleep() {
   }
 
   if (!_sdkImu.sleep()) {
+    _lastRetryMs = millis();
     LOG_ERR("GYR", "IMU sleep failed");
     return false;
   }
@@ -66,22 +73,26 @@ void HalTiltSensor::update(const bool enabled, const bool inReader) {
     return;
   }
 
+  const unsigned long now = millis();
   // Only sample in the reader. Leaving the IMU awake on home/settings
   // is a milliamps-level drain with no gesture to report.
   const bool wantAwake = enabled && inReader;
   if (wantAwake && !_isAwake) {
-    _isAwake = wake();
+    if (_lastRetryMs == 0 || (now - _lastRetryMs) >= POWER_RETRY_MS) {
+      _isAwake = wake();
+    }
     return;
   }
   if (!wantAwake && _isAwake) {
-    _isAwake = !deepSleep();
+    if (_lastRetryMs == 0 || (now - _lastRetryMs) >= POWER_RETRY_MS) {
+      _isAwake = !deepSleep();
+    }
     return;
   }
   if (!wantAwake) {
     return;
   }
 
-  const unsigned long now = millis();
   // Stabilization: discard readings during gyro startup transient
   if ((now - _wakeMs) < WAKE_STABILIZE_MS) {
     return;
@@ -104,11 +115,12 @@ void HalTiltSensor::update(const bool enabled, const bool inReader) {
     }
   } else {
     // Check for new tilt gesture (with cooldown)
-    if ((now - _lastTiltMs) >= COOLDOWN_MS) {
+    if (!_hasTilted || (now - _lastTiltMs) >= COOLDOWN_MS) {
       if (tiltAxis > RATE_THRESHOLD_DPS || tiltAxis < -RATE_THRESHOLD_DPS) {
         _flickEvent = true;
         _hadActivity = true;
         _inTilt = true;
+        _hasTilted = true;
         _lastTiltMs = now;
         LOG_INF("GYR", "Flick (%.1f) dps", tiltAxis);
       }

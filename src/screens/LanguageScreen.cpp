@@ -31,8 +31,11 @@ void LanguageScreen::loop() {
   } else if (input.wasReleased(MappedInput::Button::Confirm)) {
     settings.language = static_cast<uint8_t>(index);
     uiText::apply();
-    settings.save();
-    LOG_INF("LANG", "Language %u", settings.language);
+    if (!settings.save()) {
+      LOG_ERR("LANG", "Failed to save language %u", settings.language);
+    } else {
+      LOG_INF("LANG", "Language %u", settings.language);
+    }
     finish();
   }
 }

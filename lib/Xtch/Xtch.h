@@ -51,12 +51,12 @@ class XtchBook {
   // pagesUntilFullRefresh is decremented each call and reset to refreshFrequency at the periodic full refresh.
   bool drawPage(Gfx& gfx, uint32_t pageIndex, int& pagesUntilFullRefresh, int refreshFrequency);
 
-  // Best-effort load of fromPageIndex+1 into pageBuffer. No-op if already loaded
-  // or past the end. Call after drawPage when the next turn is likely +1.
-  void prefetchForward(uint32_t fromPageIndex);
+  // Best-effort load of fromPageIndex+1 into pageBuffer. No-op if already loaded,
+  // past the end, or larger than the panel. Call after drawPage when the next turn is likely +1.
+  void prefetchForward(uint32_t fromPageIndex, int maxWidth = 0, int maxHeight = 0);
 
  private:
-  char filepath[256]{};
+  char filepath[512]{};
   char bookTitle[128]{};
   char bookAuthor[64]{};
   HalFile file;
@@ -73,6 +73,7 @@ class XtchBook {
   // so the next open does not have to find a ~50 KB hole in a fragmented heap.
   static uint8_t* pageBuffer;
   static size_t pageBufferCapacity;
+  static uint8_t* inflateBuffer;
   uint32_t loadedPageIndex = 0xFFFFFFFFu;
 
   // Spatial page-table window: 4 behind / 59 ahead of the miss, 1 KB, O(1) in

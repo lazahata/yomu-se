@@ -19,15 +19,17 @@ bool WifiManager::scanComplete(std::vector<Network>& out) {
   if (n == WIFI_SCAN_RUNNING) {
     return false;
   }
-  if (n == WIFI_SCAN_FAILED) {
-    LOG_ERR("WIFI", "Scan failed");
+  if (n < 0) {
+    LOG_ERR("WIFI", "Scan failed (%d)", n);
     out.clear();
     return true;
   }
 
   out.clear();
-  out.reserve(static_cast<size_t>(n));
-  for (int i = 0; i < n; ++i) {
+  constexpr int kMaxNetworks = 64;
+  const int capped = n > kMaxNetworks ? kMaxNetworks : n;
+  out.reserve(static_cast<size_t>(capped));
+  for (int i = 0; i < capped; ++i) {
     Network net;
     net.ssid = WiFi.SSID(i).c_str();
     net.rssi = WiFi.RSSI(i);
@@ -54,7 +56,13 @@ bool WifiManager::scanComplete(std::vector<Network>& out) {
 }
 
 void WifiManager::connect(const char* ssid, const char* password, const unsigned long timeoutMs) {
-  LOG_INF("WIFI", "Connecting to '%s'", ssid ? ssid : "");
+  if (!ssid || ssid[0] == '\0') {
+    LOG_ERR("WIFI", "Refusing connect with empty SSID");
+    connectStartMs = millis();
+    connectTimeoutMs = 0;
+    return;
+  }
+  LOG_INF("WIFI", "Connecting to '%s'", ssid);
   WiFi.persistent(false);  // Credentials live in WifiCredentialStore, not NVS.
   WiFi.setAutoReconnect(false);
   WiFi.mode(WIFI_STA);

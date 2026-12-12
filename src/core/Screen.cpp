@@ -29,7 +29,7 @@ void Screen::drawNotice(const int y) {
   if (!notice || notice[0] == '\0') {
     return;
   }
-  gfx.drawCenteredText(FONT_UI, y >= 0 ? y : gfx.height() - 28, notice);
+  gfx.drawCenteredText(FONT_UI, y >= 0 ? y : gfx.height() - 36, notice);
 }
 
 void Screen::requestUpdate() { screenManager.requestUpdate(); }
@@ -39,5 +39,5 @@ void Screen::goHome() { screenManager.goHome(); }
 bool Screen::goToReader(const char* path) { return screenManager.goToReader(path); }
 bool Screen::goToBrowser() { return screenManager.goToBrowser(); }
 bool Screen::goToSettings() { return screenManager.goToSettings(); }
-void Screen::goToFirmwareUpdate(const bool recovery) { screenManager.goToFirmwareUpdate(recovery); }
+bool Screen::goToFirmwareUpdate(const bool recovery) { return screenManager.goToFirmwareUpdate(recovery); }
 bool Screen::goToWifiFileTransfer() { return screenManager.goToWifiFileTransfer(); }

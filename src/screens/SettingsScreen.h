@@ -8,6 +8,7 @@ class SettingsScreen final : public Screen {
   // First failed save stays on this screen so the notice can paint. The next
   // Back leaves even if the card still rejects the write.
   bool saveWarned = false;
+  bool dirty = false;
 
   bool persist();
 

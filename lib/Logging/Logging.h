@@ -39,7 +39,8 @@ static HardwareSerial& logSerial = Serial;
 #define LOG_SERIAL_HAS_TX_TIMEOUT 0
 #endif
 
-void logPrintf(const char* level, const char* origin, const char* format, ...);
+void logPrintf(const char* level, const char* origin, const char* format, ...)
+    __attribute__((format(printf, 3, 4)));
 
 // Optional extra sink (SD card, etc.). `urgent` means flush now (ERR).
 using LogSinkFn = void (*)(const char* line, bool urgent);
@@ -76,23 +77,3 @@ void clearLastLogs();
 // logMessages is untrusted garbage. Callers should call clearLastLogs() when
 // this returns true so getLastLogs() does not dump corrupt data into crash reports.
 bool sanitizeLogHead();
-
-class MySerialImpl : public Print {
- public:
-  void begin(unsigned long baud) { logSerial.begin(baud); }
-
-  // Support boolean conversion for compatibility with code like:
-  //   if (Serial) or while (!Serial)
-  operator bool() const { return logSerial; }
-
-  __attribute__((deprecated("Use LOG_* macro instead"))) size_t printf(const char* format, ...);
-  size_t write(uint8_t b) override;
-  size_t write(const uint8_t* buffer, size_t size) override;
-  void flush() override;
-  static MySerialImpl instance;
-};
-
-#ifdef Serial
-#undef Serial
-#endif
-#define Serial MySerialImpl::instance

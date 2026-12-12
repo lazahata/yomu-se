@@ -1,17 +1,24 @@
 #include "MessageScreen.h"
 
 #include <Gfx.h>
+#include <esp_system.h>
 
-#include <cstring>
+#include <cstdio>
 
+#include "core/SdLog.h"
 #include "core/fontIds.h"
 
-MessageScreen::MessageScreen(Gfx& gfx, MappedInput& input, const char* message) : Screen("Message", gfx, input) {
+MessageScreen::MessageScreen(Gfx& gfx, MappedInput& input, const char* message, const bool rebootOnDismiss)
+    : Screen("Message", gfx, input), rebootOnDismiss(rebootOnDismiss) {
   snprintf(text, sizeof(text), "%s", message ? message : "");
 }
 
 void MessageScreen::loop() {
   if (input.wasReleased(MappedInput::Button::Confirm) || input.wasReleased(MappedInput::Button::Back)) {
+    if (rebootOnDismiss) {
+      sdlog::flush();
+      esp_restart();
+    }
     goHome();
   }
 }

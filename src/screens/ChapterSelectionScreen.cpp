@@ -73,8 +73,8 @@ void ChapterSelectionScreen::render() {
   gfx.drawCenteredText(FONT_UI_BOLD, 8, uiText::chapters);
 
   const int rowH = gfx.lineHeight(FONT_UI) + 8;
-  const int top = 40;
-  const int rows = (gfx.height() - top - (notice ? 48 : 24)) / rowH;
+  const int top = 48;
+  const int rows = (gfx.height() - top - (notice ? 56 : 24)) / rowH;
   const int count = static_cast<int>(chapters.size()) + 1;
   ui::followWindow(window, index, rows);
   const int last = std::min(window + rows, count);

@@ -31,4 +31,5 @@ class KeyboardScreen final : public Screen {
                 bool passwordMode);
   void loop() override;
   void render() override;
+  bool blocksSleep() const override { return true; }
 };

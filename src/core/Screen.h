@@ -38,13 +38,14 @@ class Screen {
   bool goToReader(const char* path);
   bool goToBrowser();
   bool goToSettings();
-  void goToFirmwareUpdate(bool recovery = false);
+  bool goToFirmwareUpdate(bool recovery = false);
   bool goToWifiFileTransfer();
 
   // HALF_REFRESH on the first paint after enter/resume, FAST afterwards.
   void presentUi();
 
  protected:
+  void requestCleanRefresh() { needsCleanRefresh = true; }
   // One line a screen can show after a failure that would otherwise look like
   // a dead button. Cleared by the screen when the next action succeeds.
   const char* notice = nullptr;

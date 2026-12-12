@@ -11,6 +11,10 @@ class FileTransferScreen final : public Screen {
   std::string ssid;
   FileTransferServer server;
   bool started = false;
+  bool wifiWasUp = true;
+  bool wifiDropLogged = false;
+  bool hasLoggedDrop = false;
+  unsigned long lastDropLogMs = 0;
 
  public:
   FileTransferScreen(Gfx& gfx, MappedInput& input, std::string ssid)

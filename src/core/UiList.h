@@ -21,10 +21,14 @@ inline int wrapIndex(const int index, const int delta, const int count) {
 }
 
 inline bool applyDelta(int& index, const int delta, const int count) {
-  if (delta == 0 || count <= 0) {
+  if (delta == 0 || count <= 1) {
     return false;
   }
-  index = wrapIndex(index, delta, count);
+  const int next = wrapIndex(index, delta, count);
+  if (next == index) {
+    return false;
+  }
+  index = next;
   return true;
 }
 

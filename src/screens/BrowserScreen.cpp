@@ -62,8 +62,12 @@ void BrowserScreen::load() {
     LOG_ERR("DIR", "Cannot open %s", path.c_str());
     return;
   }
+  constexpr size_t kMaxEntries = 256;
   char name[HalFile::kMaxNameBytes];
   for (HalFile file = root.openNextFile(); file; file = root.openNextFile()) {
+    if (entries.size() >= kMaxEntries) {
+      break;
+    }
     if (file.getName(name, sizeof(name)) == 0) {
       continue;
     }
@@ -78,7 +82,14 @@ void BrowserScreen::load() {
       entries.emplace_back(name);
     }
   }
-  std::sort(entries.begin(), entries.end());
+  std::sort(entries.begin(), entries.end(), [](const std::string& a, const std::string& b) {
+    const bool aDir = !a.empty() && a.back() == '/';
+    const bool bDir = !b.empty() && b.back() == '/';
+    if (aDir != bDir) {
+      return aDir;
+    }
+    return strcasecmp(a.c_str(), b.c_str()) < 0;
+  });
   if (index >= static_cast<int>(entries.size())) {
     index = 0;
   }
@@ -131,10 +142,14 @@ void BrowserScreen::activate() {
   const std::string next = joinPath(path.c_str(), name.c_str());
   LOG_INF("DIR", "Open %s", next.c_str());
   if (mode == Mode::Firmware) {
+    entries.clear();
+    entries.shrink_to_fit();
     auto screen = makeUniqueNoThrow<UpdateScreen>(gfx, input, next.c_str());
     if (!screen) {
       LOG_ERR("DIR", "OOM: update");
       setNotice(uiText::outOfMemory);
+      load();
+      requestUpdate();
       return;
     }
     notice = nullptr;
@@ -180,7 +195,7 @@ void BrowserScreen::render() {
 
   const int rowH = gfx.lineHeight(FONT_UI) + 8;
   const int top = pathY + gfx.lineHeight(FONT_UI_BOLD) + 8;
-  const int bottomPad = (mode == Mode::Firmware ? 52 : 24) + (notice ? 24 : 0);
+  const int bottomPad = (mode == Mode::Firmware ? 56 : 24) + (notice ? 28 : 0);
   const int rows = (gfx.height() - top - bottomPad) / rowH;
   ui::followWindow(window, index, rows);
   if (unreadable) {
@@ -194,9 +209,9 @@ void BrowserScreen::render() {
     }
   }
   if (notice) {
-    drawNotice(mode == Mode::Firmware ? gfx.height() - 52 : -1);
+    drawNotice(mode == Mode::Firmware ? gfx.height() - 68 : -1);
   } else if (mode == Mode::Firmware) {
-    gfx.drawCenteredText(FONT_UI, gfx.height() - 28, uiText::backToCancel);
+    gfx.drawCenteredText(FONT_UI, gfx.height() - 36, uiText::backToCancel);
   }
   presentUi();
 }

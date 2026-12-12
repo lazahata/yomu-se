@@ -251,11 +251,21 @@ footer {
 <script>
 let path = "/";
 let activeUpload = null;
+let activeUploadId = 0;
+let activeUploadDir = "/";
+let activeUploadName = "";
 let retryTimer = null;
+let retryResolve = null;
 let uploadLocked = false;
 let uploadGeneration = 0;
 let listGeneration = 0;
-const MAX_UPLOAD_ATTEMPTS = 5;
+// Counted only against attempts that move no bytes. Every chunk is resumable
+// from the device's own `received`, so a marginal card costs time, not the
+// book: giving up early stranded 48MB transfers half-written.
+const MAX_STALLED_ATTEMPTS = 20;
+const MAX_COMMIT_ATTEMPTS = 6;
+const MAX_UPLOAD_NAME_LEN = 241;
+const CHUNK_TIMEOUT_MS = 20000;
 const ICO_DIR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 012-2h5l2 2h7a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>';
 const ICO_FILE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z"/><path d="M14 3v5h5"/></svg>';
 
@@ -271,7 +281,12 @@ function resetUploadUi() {
   uploadGeneration++;
   uploadLocked = false;
   activeUpload = null;
+  activeUploadId = 0;
+  activeUploadName = "";
   if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  // Wake a backoff that is still pending so the upload loop can notice the
+  // generation changed and unwind instead of hanging on a dead timer.
+  if (retryResolve) { const r = retryResolve; retryResolve = null; r(); }
   const dropZone = document.getElementById("dropZone");
   document.getElementById("uploadProgress").style.display = "none";
   document.getElementById("uploadBar").style.width = "0%";
@@ -344,7 +359,16 @@ function load() {
   renderCrumbs();
   const attemptFetch = (attempt) => {
     fetch("/api/files?path=" + encodeURIComponent(path), {cache: "no-store"})
-      .then(r => r.json())
+      .then(r => {
+        if (!r.ok) {
+          return r.text().then(t => {
+            let msg = t || ("HTTP " + r.status);
+            try { const j = JSON.parse(t); if (j && j.error) msg = j.error; } catch (e) {}
+            throw new Error(msg);
+          });
+        }
+        return r.json();
+      })
       .then(items => {
         if (generation !== listGeneration) return;
         if (!Array.isArray(items)) throw new Error("bad file list");
@@ -422,221 +446,332 @@ function crc32Update(crc, bytes) {
   for (let i = 0; i < bytes.length; i++) crc = (table[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8)) >>> 0;
   return crc;
 }
+function crc32Finish(crc) { return (crc ^ 0xFFFFFFFF) >>> 0; }
+function crc32Bytes(bytes) { return crc32Finish(crc32Update(0xFFFFFFFF, bytes)); }
+
+// Whole-file checksum, streamed so a large book never sits in memory twice.
+// Computed once and reused across every retry of that file.
 function crc32File(file) {
-  const finish = (crc) => (crc ^ 0xFFFFFFFF) >>> 0;
   if (!file.stream) {
-    return file.arrayBuffer().then(buf => finish(crc32Update(0xFFFFFFFF, new Uint8Array(buf))));
+    return file.arrayBuffer().then(buf => crc32Bytes(new Uint8Array(buf)));
   }
   const reader = file.stream().getReader();
   let crc = 0xFFFFFFFF;
   const pump = () => reader.read().then(chunk => {
-    if (chunk.done) return finish(crc);
+    if (chunk.done) return crc32Finish(crc);
     crc = crc32Update(crc, chunk.value);
     return pump();
   });
   return pump();
 }
 
-function upload(file, attempt, knownSize, fileCrc) {
+const sleep = (ms) => new Promise(r => {
+  retryResolve = r;
+  retryTimer = setTimeout(() => { retryTimer = null; retryResolve = null; r(); }, ms);
+});
+
+function postForm(url, fields) {
+  const body = Object.keys(fields)
+    .map(k => encodeURIComponent(k) + "=" + encodeURIComponent(fields[k]))
+    .join("&");
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: body
+  }).then(r => r.text().then(t => {
+    let json = null;
+    try { json = JSON.parse(t); } catch (e) {}
+    return { status: r.status, json: json, text: t };
+  })).catch(() => ({ status: 0, json: null, text: "" }));
+}
+
+// Resolves instead of rejecting: every outcome here is a retry decision, not
+// an exception. status 0 is a dropped connection, -1 is a user cancel.
+function postChunk(uploadId, offset, bytes, onProgress) {
+  return new Promise(resolve => {
+    const xhr = new XMLHttpRequest();
+    activeUpload = xhr;
+    xhr.timeout = CHUNK_TIMEOUT_MS;
+    xhr.upload.onprogress = (e) => onProgress(e.loaded);
+    const done = (status) => {
+      if (activeUpload === xhr) activeUpload = null;
+      let json = null;
+      try { json = JSON.parse(xhr.responseText); } catch (e) {}
+      resolve({ status: status, json: json, text: xhr.responseText });
+    };
+    xhr.onload = () => done(xhr.status);
+    xhr.onerror = () => done(0);
+    xhr.ontimeout = () => done(0);
+    xhr.onabort = () => done(-1);
+    xhr.open("POST", "/api/upload/chunk");
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.setRequestHeader("X-Up-Id", String(uploadId));
+    xhr.setRequestHeader("X-Up-Offset", String(offset));
+    xhr.setRequestHeader("X-Up-Crc", String(crc32Bytes(bytes)));
+    xhr.send(bytes);
+  });
+}
+
+// The file is sent as a sequence of independent chunk POSTs. The device is
+// the authority on how much it holds: every reply carries `received`, and we
+// always send from there. A failure costs one chunk, never the whole book.
+async function upload(file) {
   if (!file) return;
-  if (file.name.length > 250) {
-    status("Filename too long (max 250 characters)", "bad");
+  if (file.name.length > MAX_UPLOAD_NAME_LEN) {
+    status("Filename too long (max " + MAX_UPLOAD_NAME_LEN + " characters)", "bad");
     return;
   }
+  if (!file.size) { status("That file is empty", "bad"); return; }
   if (uploadBusy()) { status("Upload already in progress", "bad"); return; }
 
   const generation = ++uploadGeneration;
+  const live = () => generation === uploadGeneration;
   uploadLocked = true;
   const dir = path;
-  const dest = (dir === "/" ? "" : dir) + "/" + file.name;
-  const wrap = document.getElementById("uploadProgress");
+  activeUploadDir = dir;
+  activeUploadName = file.name;
+  activeUploadId = 0;
   const bar = document.getElementById("uploadBar");
-  const cancelBtn = document.getElementById("cancelUpload");
   const dropZone = document.getElementById("dropZone");
-  wrap.style.display = "block";
-  cancelBtn.style.display = "inline-flex";
+  document.getElementById("uploadProgress").style.display = "block";
+  document.getElementById("cancelUpload").style.display = "inline-flex";
   dropZone.classList.add("busy");
   dropZone.querySelector(".drop-title").textContent = file.name;
-  dropZone.querySelector(".drop-sub").textContent =
-    typeof fileCrc !== "number" ? "checking file" : (attempt ? "resuming" : "sending to device");
+  dropZone.querySelector(".drop-sub").textContent = "checking file";
 
-  const failUpload = (message) => {
-    if (generation !== uploadGeneration) return;
+  const fail = (message) => {
+    if (!live()) return;
     resetUploadUi();
     status(message || "Upload failed — wait a moment and try again", "bad");
   };
 
-  let checksum = typeof fileCrc === "number" ? fileCrc : 0;
-
-  const scheduleRetry = (nextSize, message) => {
-    if (generation !== uploadGeneration) return;
-    activeUpload = null;
-    if ((attempt || 0) + 1 >= MAX_UPLOAD_ATTEMPTS) {
-      failUpload("Upload failed — wait a moment and try again");
-      return;
-    }
-    status(message || "Connection dropped, resuming…");
-    const wait = Math.min(8000, 1000 * Math.pow(2, attempt || 0));
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      uploadLocked = false;
-      upload(file, (attempt || 0) + 1, nextSize, checksum);
-    }, wait);
+  let sentBytes = 0;
+  let startedAt = 0;
+  const showProgress = (done) => {
+    const pct = Math.min(100, Math.round((done / file.size) * 100));
+    bar.style.width = pct + "%";
+    const elapsed = (performance.now() - startedAt) / 1000;
+    const speed = elapsed > 0.5 ? sentBytes / elapsed : 0;
+    status("Uploading " + pct + "%  ·  " + formatSize(done) + " / " + formatSize(file.size) +
+           (speed ? "  ·  " + formatSize(speed) + "/s" : ""));
   };
 
-  const sendAt = (offset) => {
-    if (generation !== uploadGeneration) return;
-    if (offset > file.size) offset = 0;
-    let lastTime = performance.now();
-    let lastLoaded = offset;
-    let speed = 0;
-    if (offset > 0 && file.size) {
-      const pct = Math.round((offset / file.size) * 100);
-      bar.style.width = pct + "%";
-      status("Resuming at " + pct + "%");
-    } else {
-      bar.style.width = "0%";
-    }
-
-    const xhr = new XMLHttpRequest();
-    activeUpload = xhr;
-    xhr.timeout = 10 * 60 * 1000;
-    xhr.upload.onprogress = (e) => {
-      const now = performance.now();
-      const dt = (now - lastTime) / 1000;
-      const loaded = offset + e.loaded;
-      if (dt > 0.2) {
-        const instantSpeed = (loaded - lastLoaded) / dt;
-        speed = speed ? speed * 0.7 + instantSpeed * 0.3 : instantSpeed;
-        lastTime = now;
-        lastLoaded = loaded;
-      }
-      if (file.size) {
-        const pct = Math.min(100, Math.round((loaded / file.size) * 100));
-        bar.style.width = pct + "%";
-        status("Uploading " + pct + "%  ·  " + formatSize(loaded) + " / " + formatSize(file.size) +
-               "  ·  " + formatSize(speed) + "/s");
-      } else {
-        status("Uploading  ·  " + formatSize(loaded) + "  ·  " + formatSize(speed) + "/s");
-      }
-    };
-    xhr.onload = () => {
-      if (generation !== uploadGeneration) return;
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resetUploadUi();
-        status(xhr.responseText, "ok");
-        load();
-        return;
-      }
-      if (xhr.status === 409) {
-        const m = /^size=(\d+)/.exec(xhr.responseText || "");
-        scheduleRetry(m ? Number(m[1]) : 0);
-        return;
-      }
-      if (xhr.status >= 500 && (xhr.responseText || "").indexOf("verify") === 0) {
-        scheduleRetry(0, "Check failed, sending again…");
-        return;
-      }
-      if (xhr.status >= 400 && xhr.status < 500) {
-        failUpload(xhr.responseText || "Upload rejected");
-        return;
-      }
-      scheduleRetry();
-    };
-    xhr.onerror = () => scheduleRetry();
-    xhr.ontimeout = () => scheduleRetry();
-    xhr.onabort = () => {
-      if (generation !== uploadGeneration) return;
-      resetUploadUi();
-      status("Upload canceled");
-      load();
-    };
-    xhr.open("POST", "/upload");
-    xhr.setRequestHeader("Content-Type", "application/octet-stream");
-    xhr.setRequestHeader("X-File-Path", encodeURIComponent(dir));
-    xhr.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
-    xhr.setRequestHeader("X-File-Offset", String(offset));
-    xhr.setRequestHeader("X-File-Size", String(file.size));
-    xhr.setRequestHeader("X-File-Crc32", String(checksum));
-    xhr.send(offset ? file.slice(offset) : file);
-  };
-
-  const startSend = (crc) => {
-    if (generation !== uploadGeneration) return;
-    checksum = crc;
-    dropZone.querySelector(".drop-sub").textContent =
-      !attempt ? "sending to device" : (knownSize === 0 ? "sending again" : "resuming");
-    if (!attempt) {
-      sendAt(0);
-      return;
-    }
-    if (typeof knownSize === "number") {
-      sendAt(knownSize);
-      return;
-    }
-    fetch("/api/partial?path=" + encodeURIComponent(dest), {cache: "no-store"})
-      .then(r => {
-        if (!r.ok) throw new Error("partial");
-        return r.json();
-      })
-      .then(j => sendAt(j && typeof j.size === "number" ? j.size : 0))
-      .catch(() => scheduleRetry());
-  };
-
-  if (typeof fileCrc !== "number") {
-    status("Checking file…");
-    crc32File(file).then(startSend).catch(() => failUpload("Could not read file"));
+  status("Checking file…");
+  let fileCrc;
+  try {
+    fileCrc = await crc32File(file);
+  } catch (e) {
+    fail("Could not read that file");
     return;
   }
-  startSend(fileCrc);
+  if (!live()) return;
+
+  const begin = () => postForm("/api/upload/begin",
+    { path: dir, name: file.name, size: file.size, crc: fileCrc });
+
+  let stalled = 0;
+  let highWater = 0;
+  const resyncWithBackoff = async (retryLabel) => {
+    while (live()) {
+      status(retryLabel);
+      await sleep(Math.min(8000, 500 * Math.pow(2, stalled)));
+      if (!live()) return null;
+      const resync = await begin();
+      if (!live()) return null;
+      if (resync.status === 200 && resync.json && resync.json.id) {
+        return resync.json;
+      }
+      if (resync.status >= 400 && resync.status < 500) {
+        fail((resync.json && resync.json.error) || "Device would not accept that file");
+        return null;
+      }
+      if (++stalled >= MAX_STALLED_ATTEMPTS) {
+        fail("Lost contact with the device — kept " + formatSize(highWater) + ". Send the same file again to resume.");
+        return null;
+      }
+    }
+    return null;
+  };
+
+  let opened = await begin();
+  if (!live()) return;
+  if (opened.status === 0 || opened.status >= 500) {
+    const recovered = await resyncWithBackoff("Connecting to device…");
+    if (!recovered) return;
+    opened = { status: 200, json: recovered };
+  }
+  if (opened.status !== 200 || !opened.json || !opened.json.id) {
+    fail((opened.json && opened.json.error) || "Device would not accept that file");
+    return;
+  }
+  let uploadId = opened.json.id;
+  activeUploadId = uploadId;
+  let received = opened.json.received || 0;
+  const chunkSize = opened.json.chunk || 262144;
+  highWater = received;
+  dropZone.querySelector(".drop-sub").textContent = received ? "resuming" : "sending to device";
+  if (received) status("Resuming at " + Math.round((received / file.size) * 100) + "%");
+
+  startedAt = performance.now();
+  let commitAttempts = 0;
+  while (live()) {
+    while (received < file.size) {
+      if (!live()) return;
+      const end = Math.min(received + chunkSize, file.size);
+      let bytes;
+      try {
+        bytes = new Uint8Array(await file.slice(received, end).arrayBuffer());
+      } catch (e) {
+        fail("Could not read that file");
+        return;
+      }
+      if (!live()) return;
+
+      const at = received;
+      const reply = await postChunk(uploadId, at, bytes, loaded => { if (live()) showProgress(at + loaded); });
+      if (!live() || reply.status === -1) return;
+
+      // `received` only ever moves forward, so this also guarantees the loop
+      // makes progress instead of resending the same chunk against a device
+      // that keeps answering 200.
+      if (reply.status === 200 && reply.json && reply.json.received > at) {
+        sentBytes += reply.json.received - received;
+        received = reply.json.received;
+        stalled = 0;
+        highWater = received;
+        showProgress(received);
+        continue;
+      }
+      if (reply.status === 409 && reply.json && reply.json.error === "upload superseded") {
+        fail("Another upload took over on the device");
+        return;
+      }
+      if (reply.status >= 400 && reply.status < 500 && reply.status !== 409 && reply.status !== 422) {
+        fail((reply.json && reply.json.error) || "Upload rejected");
+        return;
+      }
+
+      // 409 (offset moved), 422 (chunk arrived corrupted), 5xx, or a dropped
+      // connection. Re-ask the device where it is and send from there.
+      const resync = await resyncWithBackoff("Connection dropped, resuming…");
+      if (!resync) return;
+      uploadId = resync.id;
+      activeUploadId = uploadId;
+      received = resync.received || 0;
+      // A chunk whose reply was lost still landed, so the device can be further
+      // along than this attempt knew. Only a retry that moved nothing counts
+      // against the budget; otherwise a slow card looks like a dead transfer.
+      if (received > highWater) {
+        highWater = received;
+        stalled = 0;
+      } else if (++stalled >= MAX_STALLED_ATTEMPTS) {
+        fail("Upload stalled — the device kept " + formatSize(received) + ". Send the same file again to resume.");
+        return;
+      }
+      startedAt = performance.now();
+      sentBytes = 0;
+    }
+
+    dropZone.querySelector(".drop-sub").textContent = "verifying on card";
+    status("Verifying on device…");
+    const done = await postForm("/api/upload/commit", { id: uploadId });
+    if (!live()) return;
+    if (done.status === 200 && done.json && done.json.ok) {
+      resetUploadUi();
+      status("Uploaded " + file.name, "ok");
+      load();
+      return;
+    }
+    if (done.status === 422 || (done.json && done.json.error === "checksum mismatch")) {
+      // A failed whole-file or card-readback checksum drops the partial on the
+      // device, so the next attempt starts clean rather than appending to bad bytes.
+      fail("Checksum did not match — send the file again");
+      return;
+    }
+    if (done.status === 409 && done.json && done.json.error === "upload superseded") {
+      fail("Another upload took over on the device");
+      return;
+    }
+    if (done.status >= 400 && done.status < 500 && done.status !== 409) {
+      fail((done.json && done.json.error) || "Device could not store the file");
+      return;
+    }
+    if (++commitAttempts >= MAX_COMMIT_ATTEMPTS) {
+      fail((done.json && done.json.error) || "Device could not verify or store the file");
+      return;
+    }
+    if (done.status === 0) {
+      // The reply may have been lost after the device already published the file.
+      // Retry commit with the same id first so the server can answer idempotently.
+      status("Lost reply while finishing, checking…");
+      await sleep(Math.min(4000, 500 * commitAttempts));
+      continue;
+    }
+    // 5xx or 409 ("no upload in progress" / "incomplete"): resync via begin().
+    const resync = await resyncWithBackoff("Retrying finalize…");
+    if (!resync) return;
+    uploadId = resync.id;
+    activeUploadId = uploadId;
+    received = resync.received || 0;
+    if (received < file.size) {
+      dropZone.querySelector(".drop-sub").textContent = "resuming";
+      startedAt = performance.now();
+      sentBytes = 0;
+    }
+  }
 }
 
 function cancelUpload() {
-  if (activeUpload) activeUpload.abort();
-  else {
-    resetUploadUi();
+  const wasActive = activeUpload;
+  const dir = activeUploadDir;
+  const name = activeUploadName;
+  const id = activeUploadId;
+  resetUploadUi();
+  uploadLocked = true;
+  status("Canceling upload…");
+  if (wasActive) wasActive.abort();
+  postForm("/api/upload/cancel", { path: dir, name: name, id: id || "" }).finally(() => {
+    uploadLocked = false;
     status("Upload canceled");
     load();
-  }
+  });
+}
+
+function postAction(url, body, okMsg) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: body
+  })
+    .then(r => r.text().then(t => {
+      if (!r.ok) throw new Error(t || ("HTTP " + r.status));
+      if (okMsg) status(okMsg, "ok");
+      load();
+    }))
+    .catch(e => status("Error: " + e.message, "bad"));
 }
 
 function mkdir() {
   const name = prompt("Folder name:");
   if (!name) return;
-  fetch("/mkdir", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: "name=" + encodeURIComponent(name) + "&path=" + encodeURIComponent(path) })
-    .then(() => load())
-    .catch(e => status("Error: " + e, "bad"));
+  postAction("/mkdir", "name=" + encodeURIComponent(name) + "&path=" + encodeURIComponent(path));
 }
 
 function rename(fullPath, oldName) {
   const name = prompt("New name:", oldName);
   if (!name || name === oldName) return;
-  fetch("/rename", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: "path=" + encodeURIComponent(fullPath) + "&name=" + encodeURIComponent(name) })
-    .then(() => load())
-    .catch(e => status("Error: " + e, "bad"));
+  postAction("/rename", "path=" + encodeURIComponent(fullPath) + "&name=" + encodeURIComponent(name));
 }
 
 function move_(fullPath) {
   const dest = prompt("Destination folder (e.g. /Books):", path);
   if (!dest) return;
-  fetch("/move", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: "path=" + encodeURIComponent(fullPath) + "&dest=" + encodeURIComponent(dest) })
-    .then(() => load())
-    .catch(e => status("Error: " + e, "bad"));
+  postAction("/move", "path=" + encodeURIComponent(fullPath) + "&dest=" + encodeURIComponent(dest));
 }
 
 function del_(fullPath) {
   if (!confirm("Delete " + fullPath + "?")) return;
-  fetch("/delete", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: "path=" + encodeURIComponent(fullPath) })
-    .then(r => r.text().then(t => {
-      if (!r.ok) throw new Error(t || "delete failed");
-      status("Deleted " + fullPath, "ok");
-      load();
-    }))
-    .catch(e => status("Error: " + e.message, "bad"));
+  postAction("/delete", "path=" + encodeURIComponent(fullPath), "Deleted " + fullPath);
 }
 
 const dropZone = document.getElementById("dropZone");

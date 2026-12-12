@@ -71,11 +71,18 @@ bool HalClock::syncFromNTP() {
   }
 
   LOG_INF("CLK", "Starting NTP sync...");
+  esp_sntp_stop();
+  sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
   configTzTime("UTC0", "pool.ntp.org", "time.nist.gov");
 
   // Wait for SNTP sync to complete (up to 5 seconds)
   constexpr int maxAttempts = 50;
   for (int i = 0; i < maxAttempts; i++) {
+    if (WiFi.status() != WL_CONNECTED) {
+      LOG_ERR("CLK", "WiFi dropped during NTP sync");
+      esp_sntp_stop();
+      return false;
+    }
     if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
       time_t now = time(nullptr);
       struct tm timeinfo;

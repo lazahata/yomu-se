@@ -114,6 +114,7 @@ void bumpRefresh() {
 
 bool SettingsScreen::persist() {
   if (settings.save()) {
+    dirty = false;
     saveWarned = false;
     notice = nullptr;
     return true;
@@ -124,9 +125,8 @@ bool SettingsScreen::persist() {
 
 void SettingsScreen::loop() {
   if (input.wasReleased(MappedInput::Button::Back)) {
-    // saveWarned is set only after the notice has already been painted, so a
-    // second Back leaves without another failed write and another refresh.
-    if (saveWarned || persist()) {
+    // Only write when a setting actually changed (or an earlier save failed).
+    if (!dirty || saveWarned || persist()) {
       finish();
       return;
     }
@@ -147,32 +147,40 @@ void SettingsScreen::loop() {
         return;
       }
       notice = nullptr;
+      saveWarned = false;
       push(std::move(screen));
       return;
     } else if (index == kSleep) {
       bumpTrueSleep();
+      dirty = true;
       char sleepLog[48];
       formatTrueSleep(sleepLog, sizeof(sleepLog));
       LOG_INF("SET", "%s", sleepLog);
     } else if (index == kRefresh) {
       bumpRefresh();
+      dirty = true;
       LOG_INF("SET", "%s", refreshLabel());
     } else if (index == kNight) {
       settings.nightMode = settings.nightMode ? 0 : 1;
+      dirty = true;
       display.setInverted(settings.nightMode != 0);
       LOG_INF("SET", "Night mode %s", settings.nightMode ? "on" : "off");
     } else if (hasTilt() && index == tiltIndex()) {
       settings.tiltPageTurn = settings.tiltPageTurn ? 0 : 1;
+      dirty = true;
       LOG_INF("SET", "Tilt page turn %s", settings.tiltPageTurn ? "on" : "off");
     } else if (hasTilt() && index == gyroIndex()) {
       bumpGyroAutoOff();
+      dirty = true;
       LOG_INF("SET", "Gyro auto-off %u sec", settings.gyroAutoOffSeconds);
     } else if (index == firmwareIndex()) {
-      if (!persist()) {
+      if (dirty && !persist()) {
         saveWarned = true;
         return;
       }
-      goToFirmwareUpdate();
+      if (!goToFirmwareUpdate()) {
+        setNotice(uiText::outOfMemory);
+      }
       return;
     }
     if (!persist()) {

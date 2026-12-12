@@ -5,8 +5,10 @@
 #include <HalDisplay.h>
 #include <HalGPIO.h>
 #include <HalPowerManager.h>
+#include <HalStorage.h>
 #include <HalTiltSensor.h>
 #include <Logging.h>
+#include <WiFi.h>
 
 #include "core/ScreenManager.h"
 #include "core/SdLog.h"
@@ -15,15 +17,19 @@
 extern Gfx gfx;
 
 namespace {
-unsigned long allowSleepAt = 0;
+unsigned long wakeHoldStart = 0;
+bool hasWakeHold = false;
 unsigned long lastActivity = 0;
 bool wakePowerReleasePending = false;
 bool powerReleasedSinceWake = false;
 bool pendingPowerOff = false;
 bool tiltLock = false;
 constexpr unsigned long kShortPressMs = 800;
+constexpr unsigned long kWakeSleepGuardMs = 2000;
 
-bool powerHoldAllowed() { return powerReleasedSinceWake && millis() >= allowSleepAt; }
+bool powerHoldAllowed() {
+  return powerReleasedSinceWake && (!hasWakeHold || (millis() - wakeHoldStart) >= kWakeSleepGuardMs);
+}
 
 bool isLongPowerHold(const HalGPIO& gpio) {
   return gpio.isPressed(HalGPIO::BTN_POWER) && gpio.getPowerButtonHeldTime() > kShortPressMs;
@@ -62,6 +68,10 @@ void paintReaderCornerDots(const bool gyroOff, const bool powerOff) {
 void enterDeepSleep(HalGPIO& gpio) {
   // Sleep prep (panel refresh, GPIO13 latch) must not run at the 10 MHz idle clock.
   HalPowerManager::Lock powerLock;
+  if (WiFi.getMode() != WIFI_MODE_NULL) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
   sdlog::flush();
   if (screenManager.isReader()) {
     paintReaderCornerDots(tiltLock, true);
@@ -70,6 +80,7 @@ void enterDeepSleep(HalGPIO& gpio) {
   }
   halTiltSensor.deepSleep();
   display.deepSleep();
+  Storage.shutdown();
   powerManager.startDeepSleep(gpio);
 }
 
@@ -97,8 +108,9 @@ void power::noteWakeHold() {
   wakePowerReleasePending = true;
   powerReleasedSinceWake = false;
   pendingPowerOff = false;
-  allowSleepAt = millis() + 2000;
-  lastActivity = millis();
+  wakeHoldStart = millis();
+  hasWakeHold = true;
+  lastActivity = wakeHoldStart;
   LOG_DBG("SLP", "Wake hold, sleep allowed in 2s");
 }
 
@@ -154,7 +166,7 @@ bool power::maybeSleep(HalGPIO& gpio, const Settings& settings) {
     return true;
   }
   const unsigned long gyroMs = settings.gyroAutoOffTimeoutMs();
-  if (gyroMs > 0 && !tiltLock && settings.tiltPageTurn && idleMs >= gyroMs) {
+  if (gyroMs > 0 && !tiltLock && settings.tiltPageTurn && halTiltSensor.isAvailable() && idleMs >= gyroMs) {
     LOG_INF("SLP", "Idle timeout, gyro lock");
     setTiltLock(true);
   }
@@ -175,6 +187,12 @@ void power::paintGyroOffMarker() { paintReaderCornerDots(true, false); }
 bool power::maybeToggleTiltLock(HalGPIO& gpio) {
   // The release that ends a wake hold is not a key the user meant to press.
   if (wakePowerReleasePending) {
+    return false;
+  }
+  // Ignore Power button press/release so holding Power to sleep does not
+  // unlock gyro and flash a blocking page refresh right before deep sleep.
+  if (gpio.isPressed(HalGPIO::BTN_POWER) || gpio.wasPressed(HalGPIO::BTN_POWER) ||
+      gpio.wasReleased(HalGPIO::BTN_POWER)) {
     return false;
   }
   if (tiltLock && (gpio.wasAnyPressed() || gpio.wasAnyReleased())) {

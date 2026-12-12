@@ -27,9 +27,18 @@ bool parseOffsetJson(const char* body, uint8_t& out) {
   }
   const char* p = strstr(body, "\"offset\"");
   if (p) {
-    p = strchr(p, ':');
+    p = strchr(p + 8, ':');
     if (p) {
-      return secondsToBiased(atoi(p + 1), out);
+      ++p;
+      while (*p == ' ' || *p == '\t') {
+        ++p;
+      }
+      char* end = nullptr;
+      const long secs = strtol(p, &end, 10);
+      if (end != p && (*end == ',' || *end == '}' || *end == ' ' || *end == '\t' || *end == '\r' || *end == '\n' ||
+                       *end == '\0')) {
+        return secondsToBiased(static_cast<int>(secs), out);
+      }
     }
   }
   p = strstr(body, "\"utc_offset\"");
@@ -41,8 +50,16 @@ bool parseOffsetJson(const char* body, uint8_t& out) {
     return false;
   }
   ++p;
-  while (*p == ' ' || *p == '"') {
+  while (*p == ' ' || *p == '\t') {
     ++p;
+  }
+  if (*p != '"') {
+    return false;
+  }
+  ++p;
+  const char* closeQuote = strchr(p, '"');
+  if (!closeQuote) {
+    return false;
   }
   int sign = 1;
   if (*p == '+') {
@@ -51,10 +68,24 @@ bool parseOffsetJson(const char* body, uint8_t& out) {
     sign = -1;
     ++p;
   }
-  const int hours = atoi(p);
-  const char* colon = strchr(p, ':');
-  const int mins = colon ? atoi(colon + 1) : 0;
-  return secondsToBiased(sign * (hours * 3600 + mins * 60), out);
+  if (p >= closeQuote || *p < '0' || *p > '9') {
+    return false;
+  }
+  char* end = nullptr;
+  const long hours = strtol(p, &end, 10);
+  if (end == p || end > closeQuote) {
+    return false;
+  }
+  long mins = 0;
+  if (end < closeQuote && *end == ':') {
+    const char* minStart = end + 1;
+    char* minEnd = nullptr;
+    mins = strtol(minStart, &minEnd, 10);
+    if (minEnd == minStart || minEnd > closeQuote) {
+      return false;
+    }
+  }
+  return secondsToBiased(sign * static_cast<int>(hours * 3600 + mins * 60), out);
 }
 
 // http://host[:port]/path  — plain TCP. HTTPS is not linked.
@@ -114,38 +145,44 @@ bool httpGetBody(const char* url, char* buf, const size_t bufSize) {
   client.print("\r\nConnection: close\r\n\r\n");
 
   char line[160];
+  size_t lineLen = 0;
+  bool lineOverflow = false;
   int status = -1;
   bool inHeader = true;
   size_t bodyLen = 0;
   buf[0] = '\0';
-  const unsigned long deadline = millis() + 4000;
-  while ((client.connected() || client.available()) && millis() < deadline) {
+  const unsigned long startMs = millis();
+  while ((client.connected() || client.available()) && (millis() - startMs) < 4000) {
     if (!client.available()) {
       delay(10);
-      continue;
-    }
-    if (inHeader) {
-      const size_t n = client.readBytesUntil('\n', line, sizeof(line) - 1);
-      if (n == 0) {
-        continue;
-      }
-      line[n] = '\0';
-      if (line[n - 1] == '\r') {
-        line[n - 1] = '\0';
-      }
-      if (line[0] == '\0') {
-        inHeader = false;
-        continue;
-      }
-      if (status < 0 && strncmp(line, "HTTP/", 5) == 0) {
-        const char* sp = strchr(line, ' ');
-        status = sp ? atoi(sp + 1) : -1;
-      }
       continue;
     }
     const int c = client.read();
     if (c < 0) {
       break;
+    }
+    if (inHeader) {
+      if (c == '\r') {
+        continue;
+      }
+      if (c == '\n') {
+        line[lineLen] = '\0';
+        if (lineLen == 0 && !lineOverflow) {
+          inHeader = false;
+        } else if (status < 0 && !lineOverflow && strncmp(line, "HTTP/", 5) == 0) {
+          const char* sp = strchr(line, ' ');
+          status = sp ? atoi(sp + 1) : -1;
+        }
+        lineLen = 0;
+        lineOverflow = false;
+        continue;
+      }
+      if (lineLen + 1 < sizeof(line)) {
+        line[lineLen++] = static_cast<char>(c);
+      } else {
+        lineOverflow = true;
+      }
+      continue;
     }
     if (bodyLen + 1 >= bufSize) {
       break;
@@ -188,11 +225,11 @@ void ClockSync::onWifiConnected() {
   if (halClock.isAvailable()) {
     bool ntpDue = true;
     Rtc::DateTime now{};
-    if (halClock.nowUtc(now) && settings.ntpSyncYear >= 2020 && settings.ntpSyncMonth >= 1 &&
+    if (halClock.nowUtc(now) && now.year >= 2020 && settings.ntpSyncYear >= 2020 && settings.ntpSyncMonth >= 1 &&
         settings.ntpSyncMonth <= 12) {
       const int last = static_cast<int>(settings.ntpSyncYear) * 12 + settings.ntpSyncMonth;
       const int cur = static_cast<int>(now.year) * 12 + now.month;
-      ntpDue = cur > last;
+      ntpDue = cur != last;
     }
     if (ntpDue) {
       LOG_INF("CLK", "Monthly NTP sync");
@@ -202,9 +239,6 @@ void ClockSync::onWifiConnected() {
           settings.ntpSyncYear = after.year;
           settings.ntpSyncMonth = after.month;
         }
-        if (!settings.clockHasBeenSynced) {
-          settings.clockHasBeenSynced = 1;
-        }
         dirty = true;
       }
     }
@@ -212,11 +246,13 @@ void ClockSync::onWifiConnected() {
 
   // Timezone HTTP is slow (~2s) and rarely changes. First connect looks it
   // up; later connects (or a manual set from the file-manager page) only
-  // correct RTC drift via NTP.
+  // correct RTC drift via NTP. Only mark synced once timezone succeeds so a
+  // failed offline first connect still retries next time.
   if (needTimezone) {
     uint8_t offsetQ = 0;
-    if (fetchTimezoneOffset(offsetQ) && offsetQ != settings.clockUtcOffsetQ) {
+    if (fetchTimezoneOffset(offsetQ)) {
       settings.clockUtcOffsetQ = offsetQ;
+      settings.clockHasBeenSynced = 1;
       dirty = true;
     }
   }

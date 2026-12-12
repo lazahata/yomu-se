@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <BoardConfig.h>
 #include <driver/gpio.h>
+#include <esp_ota_ops.h>
 #include <Gfx.h>
 #include <HalClock.h>
 #include <HalDisplay.h>
@@ -120,13 +121,16 @@ void setup() {
   const auto wakeupReason = gpio.getWakeupReason();
 
   if (!Storage.begin()) {
+    holdX3PowerRail();
     logBoot(wakeupReason);
     LOG_ERR("MAIN", "SD init failed");
     setupDisplayAndFonts();
-    screenManager.showMessage(uiText::sdCardError);
+    screenManager.showMessage(uiText::sdCardError, true);
     return;
   }
   holdX3PowerRail();
+  // Dump any retained panic report before boot logs rotate the 16-line RTC ring buffer.
+  HalSystem::checkPanic();
   // Rename a legacy card before the log sink creates /.yomu.
   migrateDataDir();
   sdlog::begin();
@@ -134,36 +138,33 @@ void setup() {
   LOG_INF("MAIN", "SD ready");
   sdlog::flush();
 
-  HalSystem::checkPanic();
   settings.load();
   uiText::apply();
   wifiCredentials.load();
   Frontlight.begin(0, 0, false);
 
+  // X4 Classic maps Up to GPIO0, an ESP32-S3 boot strap. Recovery is the
+  // other side key (Down, GPIO7) so a stuck strap cannot loop recovery.
+  const uint8_t recoveryButton = BoardConfig::isX4Classic() ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP;
   bool recoveryFirmware = false;
   switch (wakeupReason) {
-    case HalGPIO::WakeupReason::PowerButton:
-      if (!gpio.verifyPowerButtonWakeup(800, true)) {
-        LOG_INF("MAIN", "Power press too short, sleeping");
-        sdlog::flush();
-        powerManager.startDeepSleep(gpio);
-      } else {
-        LOG_INF("MAIN", "Power wake, waiting for button release");
-        power::noteWakeHold();
-        const unsigned long settleStart = millis();
-        while (millis() - settleStart < 500) {
-          gpio.update();
-          delay(10);
-        }
-        // X4 Classic maps Up to GPIO0, an ESP32-S3 boot strap. Recovery is the
-        // other side key (Down, GPIO7) so a stuck strap cannot loop recovery.
-        const uint8_t recoveryButton = BoardConfig::isX4Classic() ? HalGPIO::BTN_DOWN : HalGPIO::BTN_UP;
+    case HalGPIO::WakeupReason::PowerButton: {
+      LOG_INF("MAIN", "Power wake, waiting for button release");
+      power::noteWakeHold();
+      const unsigned long settleStart = millis();
+      while (millis() - settleStart < 500) {
+        gpio.update();
         if (gpio.isPressed(recoveryButton)) {
           recoveryFirmware = true;
-          LOG_INF("MAIN", "Recovery firmware mode (%s + POWER)", BoardConfig::isX4Classic() ? "DOWN" : "UP");
+          break;
         }
+        delay(10);
+      }
+      if (recoveryFirmware) {
+        LOG_INF("MAIN", "Recovery firmware mode (%s + POWER)", BoardConfig::isX4Classic() ? "DOWN" : "UP");
       }
       break;
+    }
     case HalGPIO::WakeupReason::AfterUSBPower:
       // Native USB on the S3 shares the cable with serial. Sleeping here loops
       // a replug straight back into sleep. The X3 charge-sleeps instead.
@@ -173,18 +174,29 @@ void setup() {
       }
       LOG_INF("MAIN", "USB-power wake, sleeping");
       sdlog::flush();
+      Storage.shutdown();
       powerManager.startDeepSleep(gpio);
       break;
     default:
+      // Allow recovery on boot-loops (WakeupReason::Other) if recovery key is held.
+      gpio.update();
+      if (gpio.isPressed(recoveryButton)) {
+        recoveryFirmware = true;
+        LOG_INF("MAIN", "Recovery firmware mode (%s held at boot)", BoardConfig::isX4Classic() ? "DOWN" : "UP");
+      }
       break;
   }
 
   setupDisplayAndFonts();
   display.setInverted(settings.nightMode != 0);
   LOG_INF("MAIN", "Display up night=%u", settings.nightMode);
+  // Cancel pending OTA rollback once storage and display are confirmed healthy.
+  esp_ota_mark_app_valid_cancel_rollback();
 
   if (recoveryFirmware) {
-    screenManager.goToFirmwareUpdate(true);
+    if (!screenManager.goToFirmwareUpdate(true)) {
+      screenManager.goHome();
+    }
     return;
   }
 
@@ -197,7 +209,9 @@ void setup() {
   if (wakeupReason == HalGPIO::WakeupReason::PowerButton && isXtchPath(settings.lastBookPath) &&
       Storage.exists(settings.lastBookPath)) {
     LOG_INF("MAIN", "Resume %s", settings.lastBookPath);
-    screenManager.goToReader(settings.lastBookPath);
+    if (!screenManager.goToReader(settings.lastBookPath)) {
+      screenManager.goHome();
+    }
   } else {
     LOG_INF("MAIN", "Go home (last='%s')", settings.lastBookPath);
     screenManager.goHome();
@@ -206,9 +220,11 @@ void setup() {
 
 void loop() {
   mappedInput.update();
-  if (power::consumeWakeRelease(gpio)) {
-    return;
-  }
+  // Release after wake hold was already ignored by isShortPowerRelease() inside
+  // mappedInput.update(), so clear the flag without dropping other queued keys.
+  power::consumeWakeRelease(gpio);
+  const bool tiltOn = settings.tiltPageTurn != 0 && !power::tiltLocked();
+  halTiltSensor.update(tiltOn, screenManager.isReader());
   power::noteUserActivity(gpio);
   if (power::maybeSleep(gpio, settings)) {
     return;
@@ -216,8 +232,6 @@ void loop() {
   if (power::maybeToggleTiltLock(gpio)) {
     return;
   }
-  const bool tiltOn = settings.tiltPageTurn != 0 && !power::tiltLocked();
-  halTiltSensor.update(tiltOn, screenManager.isReader());
   screenManager.loop();
   sdlog::poll();
   power::idleDelay();

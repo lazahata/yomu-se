@@ -27,7 +27,7 @@ void HalPowerManager::begin() {
 }
 
 void HalPowerManager::setPowerSaving(bool enabled) {
-  if (normalFreq <= 0) {
+  if (normalFreq <= 0 || modeMutex == nullptr) {
     return;  // invalid state
   }
 
@@ -37,36 +37,29 @@ void HalPowerManager::setPowerSaving(bool enabled) {
     enabled = false;
   }
 
-  // Note: We don't use mutex here to avoid too much overhead,
-  // it's not very important if we read a slightly stale value for currentLockMode
-  const LockMode mode = currentLockMode;
-
-  if (mode == None && enabled && !isLowPower) {
+  xSemaphoreTake(modeMutex, portMAX_DELAY);
+  if (lockCount == 0 && enabled && !isLowPower) {
     LOG_DBG("PWR", "Going to low-power mode");
-    if (!setCpuFrequencyMhz(LOW_POWER_FREQ)) {
+    if (setCpuFrequencyMhz(LOW_POWER_FREQ)) {
+      isLowPower = true;
+    } else {
       LOG_DBG("PWR", "Failed to set CPU frequency = %d MHz", LOW_POWER_FREQ);
-      return;
     }
-    isLowPower = true;
-
-  } else if ((!enabled || mode != None) && isLowPower) {
+  } else if ((!enabled || lockCount > 0) && isLowPower) {
     LOG_DBG("PWR", "Restoring normal CPU frequency");
-    if (!setCpuFrequencyMhz(normalFreq)) {
+    if (setCpuFrequencyMhz(normalFreq)) {
+      isLowPower = false;
+    } else {
       LOG_DBG("PWR", "Failed to set CPU frequency = %d MHz", normalFreq);
-      return;
     }
-    isLowPower = false;
   }
-
-  // Otherwise, no change needed
+  xSemaphoreGive(modeMutex);
 }
 
 void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
 #ifdef ENABLE_SERIAL_LOG
   // Tear down HWCDC so the host sees a clean disconnect and the peripheral
   // doesn't hold power domains that interfere with USB-powered GPIO wake.
-  // logSerial is the raw HWCDC reference; Serial is the MySerialImpl proxy
-  // (which doesn't expose end()).
   logSerial.end();
 #endif
 
@@ -84,13 +77,9 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
   }
 #endif
 
-  // Cut the gated peripheral rails (touch/SD/EPD on boards like the Sticky) and
-  // hold the enables off through deep sleep — otherwise the GT911 and SD card
-  // stay powered all through "off" and drain the battery. No-op on boards with
-  // no switched rails (X3 and X4 Classic). Trade-off: no touch-to-wake; wake is the power
-  // button. Must run after display.deepSleep() so the panel controller gets its
-  // deep-sleep command while its rail is still up (enterDeepSleep() in main.cpp
-  // guarantees that ordering).
+  // Cut gated peripheral rails (SD/EPD/etc.) and hold their enables off
+  // through deep sleep so peripherals don't drain the battery. Must run after
+  // display.deepSleep() and Storage.shutdown() while rails are still up.
   freeink::PowerManager::powerDownRailsForSleep();
 
   // Waits for the power button to be physically released (so holding it doesn't
@@ -102,16 +91,17 @@ uint16_t HalPowerManager::getBatteryPercentage() const {
   static const BatteryMonitor battery;
   if (BoardConfig::ACTIVE.batteryGauge.gaugeAddr != 0) {
     const unsigned long now = millis();
-    if (_batteryLastPollMs != 0 && (now - _batteryLastPollMs) < BATTERY_POLL_MS) {
+    if (_batteryHasSample && (now - _batteryLastPollMs) < BATTERY_POLL_MS) {
       return _batteryCachedPercent;
     }
 
-    _batteryLastPollMs = now;
     uint16_t percent = 0;
     if (!battery.readPercentageChecked(percent)) {
       return _batteryCachedPercent;
     }
     _batteryCachedPercent = percent;
+    _batteryLastPollMs = now;
+    _batteryHasSample = true;
     return _batteryCachedPercent;
   }
 
@@ -125,26 +115,25 @@ uint16_t HalPowerManager::getBatteryPercentage() const {
 }
 
 HalPowerManager::Lock::Lock() {
-  xSemaphoreTake(powerManager.modeMutex, portMAX_DELAY);
-  // Current limitation: only one lock at a time
-  if (powerManager.currentLockMode != None) {
-    LOG_ERR("PWR", "Lock already held, ignore");
+  if (powerManager.modeMutex == nullptr) {
     valid = false;
-  } else {
-    powerManager.currentLockMode = NormalSpeed;
-    valid = true;
+    return;
   }
+  xSemaphoreTake(powerManager.modeMutex, portMAX_DELAY);
+  ++powerManager.lockCount;
+  valid = true;
   xSemaphoreGive(powerManager.modeMutex);
-  if (valid) {
-    // Immediately restore normal CPU frequency if currently in low-power mode
-    powerManager.setPowerSaving(false);
-  }
+  // Immediately restore normal CPU frequency if currently in low-power mode
+  powerManager.setPowerSaving(false);
 }
 
 HalPowerManager::Lock::~Lock() {
+  if (!valid || powerManager.modeMutex == nullptr) {
+    return;
+  }
   xSemaphoreTake(powerManager.modeMutex, portMAX_DELAY);
-  if (valid) {
-    powerManager.currentLockMode = None;
+  if (powerManager.lockCount > 0) {
+    --powerManager.lockCount;
   }
   xSemaphoreGive(powerManager.modeMutex);
 }

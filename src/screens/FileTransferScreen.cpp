@@ -20,6 +20,11 @@ void FileTransferScreen::onEnter() {
   // NTP (monthly) / timezone HTTP must finish before WebServer binds sockets.
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
+#if FREEINK_DEVICE_X3
+  // Dial back from 19.5 dBm max PA bursts on battery so the 3.3V rail and
+  // shared SPI SD bus stay clean during sustained writes.
+  WiFi.setTxPower(WIFI_POWER_15dBm);
+#endif
   ClockSync::onWifiConnected();
   started = server.begin();
   if (!started) {
@@ -40,23 +45,21 @@ void FileTransferScreen::loop() {
   // sit until the socket timeout, which is what drops in-progress transfers.
   if (started) {
     server.handleClient();
-    static bool wasUp = true;
-    static bool dropLogged = false;
-    static unsigned long lastDropLog = 0;
     const bool up = WiFi.status() == WL_CONNECTED;
-    if (wasUp && !up) {
+    if (wifiWasUp && !up) {
       const unsigned long now = millis();
-      if (now - lastDropLog >= 5000) {
-        lastDropLog = now;
-        dropLogged = true;
+      if (!hasLoggedDrop || now - lastDropLogMs >= 5000) {
+        lastDropLogMs = now;
+        hasLoggedDrop = true;
+        wifiDropLogged = true;
         LOG_ERR("XFER", "Wi-Fi dropped status=%d rssi=%d usb=%d heap=%u", static_cast<int>(WiFi.status()), WiFi.RSSI(),
                 gpio.isUsbConnected() ? 1 : 0, static_cast<unsigned>(ESP.getFreeHeap()));
       }
-    } else if (!wasUp && up && dropLogged) {
-      dropLogged = false;
+    } else if (!wifiWasUp && up && wifiDropLogged) {
+      wifiDropLogged = false;
       LOG_INF("XFER", "Wi-Fi back rssi=%d", WiFi.RSSI());
     }
-    wasUp = up;
+    wifiWasUp = up;
   }
   if (input.wasReleased(MappedInput::Button::Back)) {
     finish();

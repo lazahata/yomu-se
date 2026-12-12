@@ -14,6 +14,7 @@ class HalStorage {
  public:
   HalStorage();
   bool begin();
+  void shutdown();
   bool ready() const;
   std::vector<String> listFiles(const char* path = "/", int maxFiles = 200);
   // Read the entire file at `path` into a String. Returns empty string on failure.
@@ -111,6 +112,7 @@ class HalFile : public Print {
   bool isDirectory() const;
   void rewindDirectory();
   bool close();
+  void clearWriteError();
   HalFile openNextFile();
   bool isOpen() const;
   operator bool() const;

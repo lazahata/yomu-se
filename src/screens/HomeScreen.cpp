@@ -83,7 +83,7 @@ void HomeScreen::render() {
   }
 
   if (hasContinue) {
-    gfx.drawText(FONT_UI, 24, gfx.height() - 48, settings.lastBookPath);
+    gfx.drawText(FONT_UI, 24, gfx.height() - (notice ? 76 : 44), settings.lastBookPath);
   }
   drawNotice();
   presentUi();

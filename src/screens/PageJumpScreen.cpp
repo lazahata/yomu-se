@@ -67,29 +67,25 @@ void PageJumpScreen::loop() {
   }
 
   bool moved = false;
-  if (input.wasReleased(MappedInput::Button::Up)) {
-    selRow = (selRow + kGridRows - 1) % kGridRows;
+  const int vDelta = input.consumeVerticalDelta();
+  const int hDelta = input.consumeHorizontalDelta();
+  if (vDelta != 0) {
+    selRow = ((selRow + vDelta) % kGridRows + kGridRows) % kGridRows;
     selCol = std::min(selCol, rowLength(selRow) - 1);
     moved = true;
-  } else if (input.wasReleased(MappedInput::Button::Down)) {
-    selRow = (selRow + 1) % kGridRows;
-    selCol = std::min(selCol, rowLength(selRow) - 1);
-    moved = true;
-  } else if (input.wasReleased(MappedInput::Button::Left)) {
-    const int len = rowLength(selRow);
-    selCol = (selCol - 1 + len) % len;
-    moved = true;
-  } else if (input.wasReleased(MappedInput::Button::Right)) {
-    const int len = rowLength(selRow);
-    selCol = (selCol + 1) % len;
-    moved = true;
-  } else if (input.wasReleased(MappedInput::Button::Confirm)) {
-    activateKey();
-    return;
   }
-
+  if (hDelta != 0) {
+    const int len = rowLength(selRow);
+    selCol = ((selCol + hDelta) % len + len) % len;
+    moved = true;
+  }
   if (moved) {
     requestUpdate();
+    return;
+  }
+  if (input.wasReleased(MappedInput::Button::Confirm)) {
+    activateKey();
+    return;
   }
 }
 
@@ -99,7 +95,6 @@ void PageJumpScreen::render() {
 
   char field[32];
   snprintf(field, sizeof(field), "%s / %u", digits.empty() ? "_" : digits.c_str(), pageCount);
-  gfx.fillRect(24, 40, gfx.width() - 48, gfx.lineHeight(FONT_UI) + 12, false);
   gfx.drawText(FONT_UI, 32, 48, field);
 
   char currentLabel[32];
@@ -107,7 +102,7 @@ void PageJumpScreen::render() {
   gfx.drawText(FONT_UI, 32, 40 + gfx.lineHeight(FONT_UI) + 20, currentLabel);
 
   const int gridTop = 40 + 2 * gfx.lineHeight(FONT_UI) + 44;
-  const int rowH = (gfx.height() - gridTop - 16) / kGridRows;
+  const int rowH = std::min(96, (gfx.height() - gridTop - 16) / kGridRows);
   for (int row = 0; row < kGridRows; ++row) {
     const int cols = rowLength(row);
     const int cellW = gfx.width() / cols;

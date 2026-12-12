@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "core/SdLog.h"
 #include "core/UiText.h"
 #include "core/fontIds.h"
 
@@ -31,6 +32,8 @@ void UpdateScreen::onEnter() {
     state = State::Failed;
     LOG_ERR("FW", "Inspect %s: %s", firmwarePath, error);
   }
+  // Drop any impatient Confirm presses queued during the blocking inspect().
+  input.resetPendingPageTaps();
   requestUpdate();
 }
 
@@ -61,9 +64,10 @@ void UpdateScreen::loop() {
       return;
     }
     gfx.clear(false);
-    gfx.drawCenteredText(FONT_UI_BOLD, gfx.height() / 2, uiText::updateComplete);
-    gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 28, uiText::restarting);
+    gfx.drawCenteredText(FONT_UI_BOLD, gfx.height() / 2 - 20, uiText::updateComplete);
+    gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 20, uiText::restarting);
     gfx.present(HalDisplay::HALF_REFRESH);
+    sdlog::flush();
     delay(800);
     esp_restart();
   } else if (state == State::Failed) {
@@ -79,16 +83,18 @@ void UpdateScreen::render() {
   }
   gfx.clear(false);
   if (state == State::Failed) {
-    gfx.drawCenteredText(FONT_UI_BOLD, gfx.height() / 2 - 16, uiText::updateFailed);
-    gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 16, uiText::error(error));
+    gfx.drawCenteredText(FONT_UI_BOLD, gfx.height() / 2 - 20, uiText::updateFailed);
+    gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 20, uiText::error(error));
   } else {
     gfx.drawCenteredText(FONT_UI_BOLD, 36, uiText::updateFirmwareQ);
     gfx.drawCenteredText(FONT_UI, 100, fileName(firmwarePath));
     char sizeLine[32];
     snprintf(sizeLine, sizeof(sizeLine), "%u KB", static_cast<unsigned>(check.size / 1024));
-    gfx.drawCenteredText(FONT_UI, 130, sizeLine);
-    gfx.drawCenteredText(FONT_UI, gfx.height() - 80, uiText::confirmToFlash);
-    gfx.drawCenteredText(FONT_UI, gfx.height() - 52, uiText::backToCancel);
+    gfx.drawCenteredText(FONT_UI, 140, sizeLine);
+    gfx.drawCenteredText(FONT_UI, gfx.height() - 88, uiText::confirmToFlash);
+    gfx.drawCenteredText(FONT_UI, gfx.height() - 48, uiText::backToCancel);
   }
-  gfx.present(HalDisplay::FAST_REFRESH);
+  gfx.present(HalDisplay::HALF_REFRESH);
+  // Require a deliberate press after the confirmation prompt is actually visible.
+  input.resetPendingPageTaps();
 }

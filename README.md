@@ -14,12 +14,13 @@ One firmware binary per device. Pages are rendered for that panel:
 ```
 src/main.cpp          boot + loop
 src/core/             screen stack, input, settings, power, list UI
-src/screens/          home, browser, reader, chapters, settings, update
+src/network/          Wi-Fi join, HTTP file transfer, clock sync
+src/screens/          home, browser, reader, chapters, page jump, wifi, transfer, keyboard, language, settings, update
 src/platform/         chip workarounds
 lib/hal               hardware wrappers
 lib/Gfx               portrait framebuffer + UI text
 lib/Xtch              XTC container + page blit
-lib/EpdFont           Ubuntu UI fonts
+lib/EpdFont           Ubuntu + JP UI fonts
 freeink-sdk/          display and board support
 ```
 

@@ -35,14 +35,17 @@ class HalTiltSensor {
   bool _hadActivity = false;
   bool _inTilt = false;
   bool _isAwake = false;
+  bool _hasTilted = false;
   unsigned long _lastTiltMs = 0;
   unsigned long _wakeMs = 0;
+  unsigned long _lastRetryMs = 0;
 
   static constexpr float RATE_THRESHOLD_DPS = 150.0f;
   static constexpr float NEUTRAL_RATE_DPS = 50.0f;
   static constexpr unsigned long COOLDOWN_MS = 1000;
   static constexpr unsigned long POLL_INTERVAL_MS = 50;
   static constexpr unsigned long WAKE_STABILIZE_MS = 300;
+  static constexpr unsigned long POWER_RETRY_MS = 1000;
 
   mutable unsigned long _lastPollMs = 0;
 };

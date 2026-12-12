@@ -106,9 +106,12 @@ void ReaderScreen::onResume() { pagesUntilFull = 1; }
 
 void ReaderScreen::loop() {
   if (!loaded) {
+    // Drain stale page/tilt inputs so a successful retry doesn't jump pages.
+    (void)input.consumeReaderPageDelta();
     if (input.wasReleased(MappedInput::Button::Back)) {
       finish();
-    } else if (input.wasReleased(MappedInput::Button::Confirm) && tryOpen()) {
+    } else if (input.wasReleased(MappedInput::Button::Confirm)) {
+      tryOpen();
       requestUpdate();
     }
     return;
@@ -250,7 +253,7 @@ void ReaderScreen::render() {
   // during the blit; loading N+1 would delay that jump by ~146 ms.
   const int queued = input.queuedPageDelta();
   if (queued >= 0 && queued <= 1) {
-    xtch.prefetchForward(page);
+    xtch.prefetchForward(page, gfx.width(), gfx.height());
   } else {
     LOG_DBG("RDR", "Skip prefetch (queued delta %d)", queued);
   }
