@@ -1,122 +1,33 @@
 #include "HalStorage.h"
 
 #include <Arduino.h>
-#include <BoardConfig.h>
-#include <FS.h>  // need to be included before SdFat.h for compatibility with FS.h's File class
+#include <FS.h>  // must precede SdFat.h to avoid File typedef collision
 #include <Logging.h>
 #include <Memory.h>
-#include <SDCardManager.h>
+#include <SPI.h>
+#include <SdFat.h>
+#include <driver/gpio.h>
 
-#include <cassert>
+namespace {
 
-#define SDCard SDCardManager::getInstance()
+SdFs g_sd;
+
+void cutSdRail() {
+  pinMode(x3::kSdCs, OUTPUT);
+  digitalWrite(x3::kSdCs, LOW);
+  gpio_hold_dis(static_cast<gpio_num_t>(x3::kSdPowerPin));
+  pinMode(x3::kSdPowerPin, OUTPUT);
+  digitalWrite(x3::kSdPowerPin, LOW);
+  delay(60);
+  digitalWrite(x3::kSdCs, HIGH);
+}
+
+}  // namespace
 
 HalStorage HalStorage::instance;
 
-HalStorage::HalStorage() {
-  // Recursive so the same task can re-enter StorageLock without self-deadlock.
-  // openFileForRead/Write take the lock and then assign to a HalFile&
-  // out-param; if that out-param already held an Impl, its destructor takes
-  // the lock again to close the prior FsFile under serialization (see
-  // HalFile::Impl::~Impl below). Priority inheritance still applies to
-  // recursive mutexes.
-  storageMutex = xSemaphoreCreateRecursiveMutex();
-  assert(storageMutex != nullptr);
-}
-
-class HalStorage::StorageLock {
- public:
-  StorageLock() { xSemaphoreTakeRecursive(HalStorage::getInstance().storageMutex, portMAX_DELAY); }
-  ~StorageLock() { xSemaphoreGiveRecursive(HalStorage::getInstance().storageMutex); }
-};
-
-bool HalStorage::begin() {
-  StorageLock lock;
-  return SDCard.begin();
-}
-
-bool HalStorage::ready() const { return SDCard.ready(); }
-
-#define HAL_STORAGE_WRAPPED_CALL(method, ...) \
-  HalStorage::StorageLock lock;               \
-  return SDCard.method(__VA_ARGS__);
-
-void HalStorage::shutdown() {
-  StorageLock lock;
-  SDCard.shutdown();
-}
-
-bool HalStorage::remount(const uint32_t spiHz, const bool powerCycle) {
-  StorageLock lock;
-  const auto cutRail = []() {
-    const auto& sd = BoardConfig::ACTIVE.sd;
-    if (sd.powerEnable < 0) {
-      return false;
-    }
-    if (sd.cs >= 0) {
-      pinMode(sd.cs, OUTPUT);
-      digitalWrite(sd.cs, LOW);
-    }
-    pinMode(sd.powerEnable, OUTPUT);
-    digitalWrite(sd.powerEnable, sd.powerActiveHigh ? LOW : HIGH);
-    delay(60);
-    if (sd.cs >= 0) {
-      digitalWrite(sd.cs, HIGH);
-    }
-    return true;
-  };
-
-  if (!powerCycle && SDCard.ready()) {
-    SDCard.syncFilesystem();
-  }
-  if (spiHz != 0) {
-    BoardConfig::ACTIVE.sd.spiHz = spiHz;
-  }
-  if (powerCycle) {
-    cutRail();
-  }
-  if (SDCard.begin()) {
-    return true;
-  }
-  if (!powerCycle && cutRail()) {
-    return SDCard.begin();
-  }
-  return false;
-}
-
-std::vector<String> HalStorage::listFiles(const char* path, int maxFiles) {
-  HAL_STORAGE_WRAPPED_CALL(listFiles, path, maxFiles);
-}
-
-String HalStorage::readFile(const char* path) { HAL_STORAGE_WRAPPED_CALL(readFile, path); }
-
-bool HalStorage::readFileToStream(const char* path, Print& out, size_t chunkSize) {
-  HAL_STORAGE_WRAPPED_CALL(readFileToStream, path, out, chunkSize);
-}
-
-size_t HalStorage::readFileToBuffer(const char* path, char* buffer, size_t bufferSize, size_t maxBytes) {
-  HAL_STORAGE_WRAPPED_CALL(readFileToBuffer, path, buffer, bufferSize, maxBytes);
-}
-
-bool HalStorage::writeFile(const char* path, const String& content) {
-  HAL_STORAGE_WRAPPED_CALL(writeFile, path, content);
-}
-
-bool HalStorage::ensureDirectoryExists(const char* path) { HAL_STORAGE_WRAPPED_CALL(ensureDirectoryExists, path); }
-
-class HalFile::Impl {
- public:
-  Impl(FsFile&& fsFile) : file(std::move(fsFile)) {}
-  // SdFat is not thread-safe; FsFile::close() touches SD/SPI and must run
-  // under StorageLock or it races SdSpiCard::m_spiActive across tasks and
-  // trips FreeRTOS's xTaskPriorityDisinherit assert. The FsFile member
-  // destructor (DESTRUCTOR_CLOSES_FILE=1) will close() again after the lock
-  // releases, but close() on an already-closed FsFile is a no-op. See SdFat
-  // issue #518 and the HAL note in CLAUDE.md.
-  ~Impl() {
-    HalStorage::StorageLock lock;
-    file.close();
-  }
+struct HalFile::Impl {
+  explicit Impl(FsFile&& fsFile) : file(std::move(fsFile)) {}
   FsFile file;
 };
 
@@ -126,9 +37,143 @@ HalFile::~HalFile() = default;
 HalFile::HalFile(HalFile&&) = default;
 HalFile& HalFile::operator=(HalFile&&) = default;
 
+bool HalStorage::begin() {
+  // Release any deep-sleep hold on the SD power rail before enabling it.
+  gpio_hold_dis(static_cast<gpio_num_t>(x3::kSdPowerPin));
+  pinMode(x3::kSdPowerPin, OUTPUT);
+  digitalWrite(x3::kSdPowerPin, HIGH);
+  delay(10);
+
+  // Deselect the display on the shared SPI bus before probing the SD card.
+  pinMode(x3::kEpdCs, OUTPUT);
+  digitalWrite(x3::kEpdCs, HIGH);
+
+  SPI.begin(x3::kSpiSclk, x3::kSpiMiso, x3::kSpiMosi, x3::kSdCs);
+
+  const bool cardReady = g_sd.cardBegin(SdSpiConfig(x3::kSdCs, SHARED_SPI, currentSpiHz));
+  const bool volumeReady = cardReady && g_sd.volumeBegin();
+  if (!volumeReady) {
+    LOG_ERR("SD", "init failed (err=0x%02X data=0x%02X clk=%luHz)", g_sd.sdErrorCode(), g_sd.sdErrorData(),
+            static_cast<unsigned long>(currentSpiHz));
+    initialized = false;
+    return false;
+  }
+
+  initialized = true;
+  LOG_DBG("SD", "mounted (%luHz)", static_cast<unsigned long>(currentSpiHz));
+  return true;
+}
+
+bool HalStorage::syncFilesystem() {
+  if (!initialized) {
+    return false;
+  }
+  FsFile root;
+  if (!root.openRoot(&g_sd)) {
+    return false;
+  }
+  const bool synced = root.sync();
+  const bool closed = root.close();
+  return synced && closed;
+}
+
+void HalStorage::shutdown() {
+  if (initialized) {
+    syncFilesystem();
+  }
+}
+
+bool HalStorage::remount(const uint32_t spiHz, const bool powerCycle) {
+  if (!powerCycle && initialized) {
+    syncFilesystem();
+  }
+  if (spiHz != 0) {
+    currentSpiHz = spiHz;
+  }
+  if (powerCycle) {
+    cutSdRail();
+  }
+  if (begin()) {
+    return true;
+  }
+  if (!powerCycle) {
+    cutSdRail();
+    return begin();
+  }
+  return false;
+}
+
+size_t HalStorage::readFileToBuffer(const char* path, char* buffer, const size_t bufferSize, const size_t maxBytes) {
+  if (!buffer || bufferSize == 0) {
+    return 0;
+  }
+  buffer[0] = '\0';
+  if (!initialized || !path) {
+    return 0;
+  }
+
+  FsFile f = g_sd.open(path, O_RDONLY);
+  if (!f) {
+    return 0;
+  }
+
+  const size_t maxToRead = (maxBytes == 0) ? (bufferSize - 1) : min(maxBytes, bufferSize - 1);
+  size_t total = 0;
+  while (f.available() && total < maxToRead) {
+    const size_t want = min(maxToRead - total, static_cast<size_t>(64));
+    const int r = f.read(buffer + total, want);
+    if (r <= 0) {
+      break;
+    }
+    total += static_cast<size_t>(r);
+  }
+  buffer[total] = '\0';
+  f.close();
+  return total;
+}
+
+bool HalStorage::writeFileAtomic(const char* path, const char* tmpPath, const void* data, const size_t len) {
+  if (!initialized || !path || !tmpPath || (!data && len > 0)) {
+    return false;
+  }
+  FsFile tmp = g_sd.open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC);
+  if (!tmp) {
+    return false;
+  }
+  const bool wrote = tmp.write(data, len) == len && tmp.sync() && tmp.close();
+  if (!wrote) {
+    tmp.close();
+    g_sd.remove(tmpPath);
+    return false;
+  }
+  g_sd.remove(path);
+  if (!g_sd.rename(tmpPath, path)) {
+    g_sd.remove(tmpPath);
+    return false;
+  }
+  return true;
+}
+
+bool HalStorage::ensureDirectoryExists(const char* path) {
+  if (!initialized || !path) {
+    return false;
+  }
+  if (g_sd.exists(path)) {
+    FsFile dir = g_sd.open(path);
+    const bool isDir = dir && dir.isDirectory();
+    dir.close();
+    if (isDir) {
+      return true;
+    }
+  }
+  return g_sd.mkdir(path);
+}
+
 HalFile HalStorage::open(const char* path, const oflag_t oflag) {
-  StorageLock lock;  // ensure thread safety for the duration of this function
-  FsFile fsFile = SDCard.open(path, oflag);
+  if (!initialized) {
+    return HalFile();
+  }
+  FsFile fsFile = g_sd.open(path, oflag);
   if (!fsFile.isOpen()) {
     return HalFile();
   }
@@ -140,31 +185,20 @@ HalFile HalStorage::open(const char* path, const oflag_t oflag) {
   return HalFile(std::move(impl));
 }
 
-bool HalStorage::mkdir(const char* path, const bool pFlag) { HAL_STORAGE_WRAPPED_CALL(mkdir, path, pFlag); }
-
-bool HalStorage::exists(const char* path) { HAL_STORAGE_WRAPPED_CALL(exists, path); }
-
-bool HalStorage::remove(const char* path) { HAL_STORAGE_WRAPPED_CALL(remove, path); }
+bool HalStorage::mkdir(const char* path, const bool pFlag) { return initialized && g_sd.mkdir(path, pFlag); }
+bool HalStorage::exists(const char* path) { return initialized && g_sd.exists(path); }
+bool HalStorage::remove(const char* path) { return initialized && g_sd.remove(path); }
 bool HalStorage::rename(const char* oldPath, const char* newPath) {
-  HAL_STORAGE_WRAPPED_CALL(rename, oldPath, newPath);
+  return initialized && g_sd.rename(oldPath, newPath);
 }
-
-bool HalStorage::rmdir(const char* path) { HAL_STORAGE_WRAPPED_CALL(rmdir, path); }
+bool HalStorage::rmdir(const char* path) { return initialized && g_sd.rmdir(path); }
 
 bool HalStorage::openFileForRead(const char* moduleName, const char* path, HalFile& file) {
-  StorageLock lock;  // ensure thread safety for the duration of this function
-  FsFile fsFile;
-  if (!SDCard.openFileForRead(moduleName, path, fsFile) || !fsFile.isOpen()) {
-    file = HalFile();
+  file = open(path, O_RDONLY);
+  if (!file) {
+    LOG_DBG(moduleName, "Failed to open for read: %s", path ? path : "");
     return false;
   }
-  auto impl = makeUniqueNoThrow<HalFile::Impl>(std::move(fsFile));
-  if (!impl) {
-    fsFile.close();
-    file = HalFile();
-    return false;
-  }
-  file = HalFile(std::move(impl));
   return true;
 }
 
@@ -172,24 +206,12 @@ bool HalStorage::openFileForRead(const char* moduleName, const std::string& path
   return openFileForRead(moduleName, path.c_str(), file);
 }
 
-bool HalStorage::openFileForRead(const char* moduleName, const String& path, HalFile& file) {
-  return openFileForRead(moduleName, path.c_str(), file);
-}
-
 bool HalStorage::openFileForWrite(const char* moduleName, const char* path, HalFile& file) {
-  StorageLock lock;  // ensure thread safety for the duration of this function
-  FsFile fsFile;
-  if (!SDCard.openFileForWrite(moduleName, path, fsFile) || !fsFile.isOpen()) {
-    file = HalFile();
+  file = open(path, O_RDWR | O_CREAT | O_TRUNC);
+  if (!file) {
+    LOG_DBG(moduleName, "Failed to open for write: %s", path ? path : "");
     return false;
   }
-  auto impl = makeUniqueNoThrow<HalFile::Impl>(std::move(fsFile));
-  if (!impl) {
-    fsFile.close();
-    file = HalFile();
-    return false;
-  }
-  file = HalFile(std::move(impl));
   return true;
 }
 
@@ -197,107 +219,60 @@ bool HalStorage::openFileForWrite(const char* moduleName, const std::string& pat
   return openFileForWrite(moduleName, path.c_str(), file);
 }
 
-bool HalStorage::openFileForWrite(const char* moduleName, const String& path, HalFile& file) {
-  return openFileForWrite(moduleName, path.c_str(), file);
-}
+// -----------------------------------------------------------------------------
+// HalFile forwarding
+// -----------------------------------------------------------------------------
 
-bool HalStorage::removeDir(const char* path) { HAL_STORAGE_WRAPPED_CALL(removeDir, path); }
+size_t HalFile::getName(char* name, size_t len) { return impl ? impl->file.getName(name, len) : 0; }
+uint64_t HalFile::fileSize64() { return impl ? impl->file.fileSize() : 0; }
+uint64_t HalFile::validLength() const { return impl ? impl->file.validLength() : 0; }
+bool HalFile::sync() { return impl && impl->file.sync(); }
+bool HalFile::seek64(uint64_t pos) { return impl && impl->file.seekSet(pos); }
 
-// HalFile implementation
-// Allow doing file operations while ensuring thread safety via HalStorage's mutex.
-// Please keep the list below in sync with the HalFile.h header
-
-#define HAL_FILE_WRAPPED_CALL(fallback, method, ...) \
-  if (impl == nullptr) {                             \
-    return fallback;                                 \
-  }                                                  \
-  HalStorage::StorageLock lock;                      \
-  return impl->file.method(__VA_ARGS__);
-
-#define HAL_FILE_FORWARD_CALL(fallback, method, ...) \
-  if (impl == nullptr) {                             \
-    return fallback;                                 \
-  }                                                  \
-  return impl->file.method(__VA_ARGS__);
-
-void HalFile::flush() {
-  if (impl == nullptr) {
-    return;
-  }
-  HalStorage::StorageLock lock;
-  impl->file.flush();
-}
-size_t HalFile::getName(char* name, size_t len) { HAL_FILE_WRAPPED_CALL(0, getName, name, len); }
-size_t HalFile::size() { HAL_FILE_FORWARD_CALL(0, size, ); }              // already thread-safe, no need to wrap
-size_t HalFile::fileSize() { HAL_FILE_FORWARD_CALL(0, fileSize, ); }      // already thread-safe, no need to wrap
-uint64_t HalFile::fileSize64() { HAL_FILE_FORWARD_CALL(0, fileSize, ); }  // already thread-safe, no need to wrap
-uint64_t HalFile::validLength() const { HAL_FILE_WRAPPED_CALL(0, validLength, ); }
-bool HalFile::sync() { HAL_FILE_WRAPPED_CALL(false, sync, ); }
-bool HalFile::seek(size_t pos) { HAL_FILE_WRAPPED_CALL(false, seekSet, pos); }
-bool HalFile::seek64(uint64_t pos) { HAL_FILE_WRAPPED_CALL(false, seekSet, pos); }
 bool HalFile::probeContiguous() {
-  if (impl == nullptr) {
+  if (!impl) {
     return false;
   }
-  HalStorage::StorageLock lock;
   uint32_t bgn = 0;
   uint32_t end = 0;
   return impl->file.contiguousRange(&bgn, &end);
 }
+
 bool HalFile::getPos(uint64_t* position, uint32_t* cluster) {
-  if (impl == nullptr || !position || !cluster) {
+  if (!impl || !position || !cluster) {
     return false;
   }
-  HalStorage::StorageLock lock;
   fspos_t pos{};
   impl->file.fgetpos(&pos);
   *position = pos.position;
   *cluster = pos.cluster;
   return pos.cluster != 0;
 }
+
 void HalFile::setPos(const uint64_t position, const uint32_t cluster) {
-  if (impl == nullptr) {
+  if (!impl) {
     return;
   }
-  HalStorage::StorageLock lock;
-  fspos_t pos;
+  fspos_t pos{};
   pos.position = position;
   pos.cluster = cluster;
   impl->file.fsetpos(&pos);
 }
-bool HalFile::seekCur(int64_t offset) { HAL_FILE_WRAPPED_CALL(false, seekCur, offset); }
-bool HalFile::seekSet(size_t offset) { HAL_FILE_WRAPPED_CALL(false, seekSet, offset); }
-bool HalFile::preAllocate(uint64_t length) { HAL_FILE_WRAPPED_CALL(false, preAllocate, length); }
-bool HalFile::truncate(uint64_t length) { HAL_FILE_WRAPPED_CALL(false, truncate, length); }
-int HalFile::available() const { HAL_FILE_WRAPPED_CALL(0, available, ); }
-size_t HalFile::position() const { HAL_FILE_WRAPPED_CALL(0, position, ); }
-int HalFile::read(void* buf, size_t count) { HAL_FILE_WRAPPED_CALL(-1, read, buf, count); }
-int HalFile::read() { HAL_FILE_WRAPPED_CALL(-1, read, ); }
-size_t HalFile::write(const uint8_t* buf, size_t count) { HAL_FILE_WRAPPED_CALL(0, write, buf, count); }
-size_t HalFile::write(const void* buf, size_t count) { HAL_FILE_WRAPPED_CALL(0, write, buf, count); }
-size_t HalFile::write(uint8_t b) { HAL_FILE_WRAPPED_CALL(0, write, b); }
-bool HalFile::rename(const char* newPath) { HAL_FILE_WRAPPED_CALL(false, rename, newPath); }
-bool HalFile::isDirectory() const { HAL_FILE_FORWARD_CALL(false, isDirectory, ); }  // already thread-safe, no need to wrap
-void HalFile::rewindDirectory() {
-  if (impl == nullptr) {
-    return;
-  }
-  HalStorage::StorageLock lock;
-  impl->file.rewindDirectory();
-}
-bool HalFile::close() { HAL_FILE_WRAPPED_CALL(true, close, ); }
+
+bool HalFile::preAllocate(uint64_t length) { return impl && impl->file.preAllocate(length); }
+bool HalFile::truncate(uint64_t length) { return impl && impl->file.truncate(length); }
+int HalFile::read(void* buf, size_t count) { return impl ? impl->file.read(buf, count) : -1; }
+size_t HalFile::write(const void* buf, size_t count) { return impl ? impl->file.write(buf, count) : 0; }
+bool HalFile::isDirectory() const { return impl && impl->file.isDirectory(); }
+bool HalFile::close() { return !impl || impl->file.close(); }
 void HalFile::clearWriteError() {
-  if (impl == nullptr) {
-    return;
-  }
-  HalStorage::StorageLock lock;
-  impl->file.clearWriteError();
+  if (impl) impl->file.clearWriteError();
 }
+
 HalFile HalFile::openNextFile() {
-  if (impl == nullptr) {
+  if (!impl) {
     return HalFile();
   }
-  HalStorage::StorageLock lock;
   FsFile next = impl->file.openNextFile();
   if (!next.isOpen()) {
     return HalFile();
@@ -309,5 +284,6 @@ HalFile HalFile::openNextFile() {
   }
   return HalFile(std::move(nextImpl));
 }
-bool HalFile::isOpen() const { return impl != nullptr && impl->file.isOpen(); }  // already thread-safe, no need to wrap
+
+bool HalFile::isOpen() const { return impl && impl->file.isOpen(); }
 HalFile::operator bool() const { return isOpen(); }

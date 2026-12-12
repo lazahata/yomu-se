@@ -10,11 +10,13 @@ src/core/             screen stack, input, settings, power, list UI
 src/network/          Wi-Fi join, HTTP file transfer, clock sync
 src/screens/          home, browser, reader, chapters, page jump, wifi, transfer, keyboard, language, settings, update
 src/platform/         chip workarounds
-lib/hal               hardware wrappers
+lib/hal               X3 hardware drivers (UC8253/UC8279 display, SPI SD, ADC buttons, BQ27220, DS3231, QMI8658, deep sleep)
 lib/Gfx               portrait framebuffer + UI text
 lib/Xtch              XTC container + page blit
 lib/EpdFont           Ubuntu + JP UI fonts
-lib/                  vendored display and board drivers
+lib/Utf8              UTF-8 decoding helpers
+lib/Logging           serial + RTC ring-buffer logging
+lib/Memory            no-throw unique_ptr helpers
 freeink-sdk/          upstream reference submodule (not a build dependency)
 ```
 

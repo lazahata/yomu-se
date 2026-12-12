@@ -146,7 +146,6 @@ void XtchBook::close() {
   defaultWidth = 0;
   defaultHeight = 0;
   bookTitle[0] = '\0';
-  bookAuthor[0] = '\0';
   memset(&header, 0, sizeof(header));
   chapters.clear();
   chaptersAvailable = false;
@@ -259,17 +258,6 @@ xtch::Error XtchBook::readMetadata() {
     return xtch::Error::ReadError;
   }
   snprintf(bookTitle, sizeof(bookTitle), "%s", titleBuf);
-
-  char authorBuf[sizeof(bookAuthor)] = {};
-  if (!file.seek64(metaBase + 0x80)) {
-    LOG_ERR("XTCH", "Seek author failed");
-    return xtch::Error::ReadError;
-  }
-  if (file.read(authorBuf, sizeof(authorBuf) - 1) < 0) {
-    LOG_ERR("XTCH", "Read author failed");
-    return xtch::Error::ReadError;
-  }
-  snprintf(bookAuthor, sizeof(bookAuthor), "%s", authorBuf);
   return xtch::Error::Ok;
 }
 
@@ -422,10 +410,6 @@ void XtchBook::clusterLruRemember(const uint32_t pageIndex, const uint32_t clust
   if (clusterLruCount < kClusterLruSize) {
     ++clusterLruCount;
   }
-}
-
-bool XtchBook::pageInfo(const uint32_t pageIndex, xtch::PageInfo& info) {
-  return readPageTableEntry(pageIndex, info) == xtch::Error::Ok;
 }
 
 xtch::Error XtchBook::loadPageData(const uint32_t pageIndex) {
@@ -747,19 +731,7 @@ bool XtchBook::drawMonoPage(Gfx& gfx, const uint32_t pageIndex, const uint16_t p
     blitXtgFullFrame(fb, src, pageWidth, pageHeight, gfx.stride());
   } else {
     gfx.clear(false);
-    if (fb != nullptr) {
-      blitXtgMasked(fb, gfx.stride(), gfx.fbHeight(), src, pageWidth, pageHeight, ox, oy);
-    } else {
-      const size_t rowBytes = (static_cast<size_t>(pageWidth) + 7) / 8;
-      for (uint16_t y = 0; y < pageHeight; ++y) {
-        const uint8_t* row = src + static_cast<size_t>(y) * rowBytes;
-        for (uint16_t x = 0; x < pageWidth; ++x) {
-          if (((row[x >> 3] >> (7 - (x & 7))) & 1) == 0) {
-            gfx.drawPixel(ox + static_cast<int>(x), oy + static_cast<int>(y), true);
-          }
-        }
-      }
-    }
+    blitXtgMasked(fb, gfx.stride(), gfx.fbHeight(), src, pageWidth, pageHeight, ox, oy);
   }
   const unsigned long blitMs = static_cast<unsigned long>(millis() - tBlit);
 

@@ -224,7 +224,7 @@ void ClockSync::onWifiConnected() {
   const bool needTimezone = !settings.clockHasBeenSynced;
   if (halClock.isAvailable()) {
     bool ntpDue = true;
-    Rtc::DateTime now{};
+    HalClock::DateTime now{};
     if (halClock.nowUtc(now) && now.year >= 2020 && settings.ntpSyncYear >= 2020 && settings.ntpSyncMonth >= 1 &&
         settings.ntpSyncMonth <= 12) {
       const int last = static_cast<int>(settings.ntpSyncYear) * 12 + settings.ntpSyncMonth;
@@ -234,7 +234,7 @@ void ClockSync::onWifiConnected() {
     if (ntpDue) {
       LOG_INF("CLK", "Monthly NTP sync");
       if (halClock.syncFromNTP()) {
-        Rtc::DateTime after{};
+        HalClock::DateTime after{};
         if (halClock.nowUtc(after)) {
           settings.ntpSyncYear = after.year;
           settings.ntpSyncMonth = after.month;

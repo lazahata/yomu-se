@@ -1,7 +1,4 @@
 #include <Arduino.h>
-#include <BoardConfig.h>
-#include <driver/gpio.h>
-#include <esp_ota_ops.h>
 #include <Gfx.h>
 #include <HalClock.h>
 #include <HalDisplay.h>
@@ -12,8 +9,11 @@
 #include <HalTiltSensor.h>
 #include <Logging.h>
 #include <WiFi.h>
+#include <X3Pins.h>
 #include <Xtch.h>
 #include <builtinFonts/all.h>
+#include <driver/gpio.h>
+#include <esp_ota_ops.h>
 
 #include "core/MappedInput.h"
 #include "core/Power.h"
@@ -35,9 +35,6 @@ ScreenManager screenManager(gfx, mappedInput);
 EpdFont ui12RegularFont(&ubuntu_12_medium);
 EpdFont ui12BoldFont(&ubuntu_12_bold);
 EpdFont uiJpFont(&jp_12);
-EpdFontFamily ui12Family(&ui12RegularFont, &ui12BoldFont);
-EpdFontFamily ui12BoldFamily(&ui12BoldFont, &ui12BoldFont);
-EpdFontFamily uiJpFamily(&uiJpFont);
 
 static const char* wakeupName(HalGPIO::WakeupReason reason) {
   switch (reason) {
@@ -54,7 +51,7 @@ static const char* wakeupName(HalGPIO::WakeupReason reason) {
 
 static void logBoot(HalGPIO::WakeupReason wakeupReason) {
   LOG_INF("MAIN", "yomu " YOMU_VERSION " board=%s gpio=%s wake=%s rst=%d bat=%u%% panic=%d usb=%d",
-          BoardConfig::ACTIVE.name, gpio.shortName(), wakeupName(wakeupReason), static_cast<int>(esp_reset_reason()),
+          display.panelName(), gpio.shortName(), wakeupName(wakeupReason), static_cast<int>(esp_reset_reason()),
           static_cast<unsigned>(powerManager.getBatteryPercentage()), HalSystem::isRebootFromPanic() ? 1 : 0,
           gpio.isUsbConnected() ? 1 : 0);
 }
@@ -63,11 +60,7 @@ static void logBoot(HalGPIO::WakeupReason wakeupReason) {
 // if the rail sags during a long write, which cuts power and comes back as a
 // power-on reset. The pad hold keeps the level; sleep releases it first.
 static void holdX3PowerRail() {
-  const int8_t pin = BoardConfig::ACTIVE.sd.powerEnable;
-  if (pin < 0) {
-    return;
-  }
-  const gpio_num_t rail = static_cast<gpio_num_t>(pin);
+  const gpio_num_t rail = static_cast<gpio_num_t>(x3::kSdPowerPin);
   gpio_hold_dis(rail);
   gpio_set_direction(rail, GPIO_MODE_OUTPUT);
   gpio_set_level(rail, 1);
@@ -91,9 +84,9 @@ static void setupDisplayAndFonts() {
   display.begin();
   MappedInput::installBusyWaitPoll();
   gfx.begin();
-  gfx.insertFont(FONT_UI, &ui12Family);
-  gfx.insertFont(FONT_UI_BOLD, &ui12BoldFamily);
-  gfx.setFallbackFont(&uiJpFamily);
+  gfx.insertFont(FONT_UI, &ui12RegularFont);
+  gfx.insertFont(FONT_UI_BOLD, &ui12BoldFont);
+  gfx.setFallbackFont(&uiJpFont);
 }
 
 void setup() {
@@ -110,7 +103,7 @@ void setup() {
   gpio.begin();
   // Page buffer first, framebuffer second: see XtchBook::reserveScratchBuffers.
   // WifiSession::end() restarts so this runs again on a clean heap.
-  XtchBook::reserveScratchBuffers(BoardConfig::ACTIVE.displayWidth, BoardConfig::ACTIVE.displayHeight);
+  XtchBook::reserveScratchBuffers(x3::kDisplayWidth, x3::kDisplayHeight);
   powerManager.begin();
   halTiltSensor.begin();
   halClock.begin();
@@ -216,9 +209,7 @@ void loop() {
   if (power::maybeSleep(gpio, settings)) {
     return;
   }
-  if (power::maybeToggleTiltLock(gpio)) {
-    return;
-  }
+  power::maybeUnlockTilt(gpio);
   screenManager.loop();
   sdlog::poll();
   power::idleDelay();

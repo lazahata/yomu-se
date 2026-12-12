@@ -63,23 +63,8 @@ void WifiCredentialStore::load() {
 void WifiCredentialStore::save() const {
   Storage.ensureDirectoryExists("/.yomu");
   constexpr const char* kTmpPath = "/.yomu/wifi.bin.tmp";
-  HalFile f = Storage.open(kTmpPath, O_WRONLY | O_CREAT | O_TRUNC);
-  if (!f) {
-    LOG_ERR("WIFI", "Could not write %s", kTmpPath);
-    return;
-  }
-  const size_t n = f.write(this, sizeof(*this));
-  const bool flushed = n == sizeof(*this) && f.sync() && f.close();
-  f = HalFile();
-  if (!flushed) {
-    Storage.remove(kTmpPath);
-    LOG_ERR("WIFI", "Short wifi write (%u of %u)", static_cast<unsigned>(n), static_cast<unsigned>(sizeof(*this)));
-    return;
-  }
-  Storage.remove(kPath);
-  if (!Storage.rename(kTmpPath, kPath)) {
-    Storage.remove(kTmpPath);
-    LOG_ERR("WIFI", "Could not replace %s", kPath);
+  if (!Storage.writeFileAtomic(kPath, kTmpPath, this, sizeof(*this))) {
+    LOG_ERR("WIFI", "Could not save %s", kPath);
   }
 }
 

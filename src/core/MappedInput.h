@@ -6,19 +6,12 @@
 
 class MappedInput {
  public:
-  // PageBack/PageForward are the side page keys (Up/Down).
-  enum class Button : uint8_t { Back, Confirm, Left, Right, Up, Down, Power, PageBack, PageForward };
+  enum class Button : uint8_t { Back, Confirm, Left, Right, Up, Down, Power };
 
   explicit MappedInput(HalGPIO& gpio) : gpio(gpio) {}
 
   void update();
-
-  bool wasPressed(Button button) const;
   bool wasReleased(Button button) const;
-  bool isPressed(Button button) const;
-  bool wasAnyPressed() const { return gpio.wasAnyPressed(); }
-  bool wasAnyReleased() const { return gpio.wasAnyReleased(); }
-  unsigned long powerHeldMs() const { return gpio.getPowerButtonHeldTime(); }
 
   // Call once from setup() after display.begin().
   static void installBusyWaitPoll();
@@ -31,28 +24,22 @@ class MappedInput {
 
   // Net list/page delta from this frame's release edges plus taps drained during a blocking refresh.
   int consumeNavigationDelta();
-  // 2D directional deltas for grid screens (Keyboard, PageJump), including taps
-  // queued during a blocking refresh.
+  // 2D directional deltas for grid screens (Keyboard, PageJump).
   int consumeHorizontalDelta();
   int consumeVerticalDelta();
-  // Reader paging: both side buttons (Up and Down) and Left go back; Right goes
-  // forward. In a menu Up and Down still move the list.
-  // A short power press is Back on every screen. A long power hold still sleeps.
+  // Reader paging: Up, Down, and Left go back; Right goes forward; flick goes forward.
   int consumeReaderPageDelta();
 
  private:
   HalGPIO& gpio;
-  uint8_t map(Button button) const;
-
+  static uint8_t toGpio(Button button);
   static uint16_t consumePending(uint16_t& counter);
 
   // Latched once per update() so any screen can check Confirm/Back release any
-  // number of times this tick and get a consistent answer, including releases
-  // that happened mid-blocking-refresh and were recovered via busyWaitPoll.
+  // number of times this tick and get a consistent answer.
   bool confirmLatched = false;
   bool backLatched = false;
 
-  // Hook has no instance, so tap counters are static (one MappedInput exists).
   static bool busyWaitPoll(int8_t busyPin, uint8_t busyLevel);
   static uint16_t pendingUpTaps;
   static uint16_t pendingDownTaps;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <EpdFontFamily.h>
+#include <EpdFont.h>
 #include <HalDisplay.h>
 
 #include <cstdint>
@@ -18,22 +18,19 @@ class Gfx {
   int fbWidth() const { return panelWidth; }
   int fbHeight() const { return panelHeight; }
 
-  void insertFont(int id, const EpdFontFamily* family);
-  const EpdFontFamily* font(int id) const;
+  void insertFont(int id, const EpdFont* font);
+  const EpdFont* font(int id) const;
   // Used when the UI face has no glyph (Jōyō + kana packed in firmware).
-  void setFallbackFont(const EpdFontFamily* family);
+  void setFallbackFont(const EpdFont* font);
 
   void clear(bool black = false);
   void drawPixel(int x, int y, bool black);
   void fillRect(int x, int y, int w, int h, bool black);
-  void drawText(int fontId, int x, int y, const char* text, bool black = true,
-                EpdFontFamily::Style style = EpdFontFamily::REGULAR);
-  void drawCenteredText(int fontId, int y, const char* text, bool black = true,
-                        EpdFontFamily::Style style = EpdFontFamily::REGULAR);
+  void drawText(int fontId, int x, int y, const char* text, bool black = true);
+  void drawCenteredText(int fontId, int y, const char* text, bool black = true);
   // One UI-font glyph at the same y as drawText. Returns advance, or 0 if missing.
-  int drawCodepoint(int fontId, int x, int y, uint32_t cp, bool black = true,
-                    EpdFontFamily::Style style = EpdFontFamily::REGULAR);
-  int textWidth(int fontId, const char* text, EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
+  int drawCodepoint(int fontId, int x, int y, uint32_t cp, bool black = true);
+  int textWidth(int fontId, const char* text) const;
   int lineHeight(int fontId) const;
 
   void present(HalDisplay::RefreshMode mode = HalDisplay::FAST_REFRESH);
@@ -53,12 +50,12 @@ class Gfx {
 
   struct FontSlot {
     int id = 0;
-    const EpdFontFamily* family = nullptr;
+    const EpdFont* font = nullptr;
   };
   FontSlot fonts[kMaxFonts]{};
-  const EpdFontFamily* fallbackFont = nullptr;
+  const EpdFont* fallbackFont = nullptr;
 
   void toPanel(int x, int y, int& phyX, int& phyY) const;
-  const EpdFontFamily* faceFor(int fontId, uint32_t cp, EpdFontFamily::Style style) const;
+  const EpdFont* faceFor(int fontId, uint32_t cp) const;
   void blitGlyph(const EpdFontData* data, const EpdGlyph* glyph, int gx0, int gy0, bool black);
 };

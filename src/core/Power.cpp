@@ -114,8 +114,6 @@ void power::noteWakeHold() {
   LOG_DBG("SLP", "Wake hold, sleep allowed in 2s");
 }
 
-bool power::isWakeReleasePending() { return wakePowerReleasePending; }
-
 bool power::consumeWakeRelease(HalGPIO& gpio) {
   if (wakePowerReleasePending && !gpio.isPressed(HalGPIO::BTN_POWER)) {
     wakePowerReleasePending = false;
@@ -184,21 +182,20 @@ bool power::tiltLocked() { return tiltLock; }
 
 void power::paintGyroOffMarker() { paintReaderCornerDots(true, false); }
 
-bool power::maybeToggleTiltLock(HalGPIO& gpio) {
+void power::maybeUnlockTilt(HalGPIO& gpio) {
   // The release that ends a wake hold is not a key the user meant to press.
   if (wakePowerReleasePending) {
-    return false;
+    return;
   }
   // Ignore Power button press/release so holding Power to sleep does not
   // unlock gyro and flash a blocking page refresh right before deep sleep.
   if (gpio.isPressed(HalGPIO::BTN_POWER) || gpio.wasPressed(HalGPIO::BTN_POWER) ||
       gpio.wasReleased(HalGPIO::BTN_POWER)) {
-    return false;
+    return;
   }
   if (tiltLock && (gpio.wasAnyPressed() || gpio.wasAnyReleased())) {
     setTiltLock(false);
   }
-  return false;
 }
 
 void power::idleDelay() {

@@ -1,6 +1,5 @@
 #include "network/WritePacer.h"
 
-#include <BoardConfig.h>
 #include <HalStorage.h>
 #include <Logging.h>
 
@@ -66,7 +65,7 @@ void WritePacer::begin() {
   savePending = false;
   cleanBytesAtLevel = 0;
   cleanBytesSinceCeiling = 0;
-  bootSpiHz = BoardConfig::ACTIVE.sd.spiHz != 0 ? BoardConfig::ACTIVE.sd.spiHz : kDefaultBootSpiHz;
+  bootSpiHz = Storage.spiHz() != 0 ? Storage.spiHz() : kDefaultBootSpiHz;
   activeSpiHz = bootSpiHz;
 
   loadLearnedLevel();
@@ -242,20 +241,7 @@ void WritePacer::saveLearnedLevel() {
   if (len <= 0 || len >= static_cast<int>(sizeof(buf))) {
     return;
   }
-  HalFile tmp = Storage.open(kXferProfileTmpPath, O_WRONLY | O_CREAT | O_TRUNC);
-  if (!tmp) {
-    return;
-  }
-  const bool wrote =
-      tmp.write(buf, static_cast<size_t>(len)) == static_cast<size_t>(len) && tmp.sync() && tmp.close();
-  tmp = HalFile();
-  if (!wrote) {
-    Storage.remove(kXferProfileTmpPath);
-    return;
-  }
-  Storage.remove(kXferProfilePath);
-  if (!Storage.rename(kXferProfileTmpPath, kXferProfilePath)) {
-    Storage.remove(kXferProfileTmpPath);
+  if (!Storage.writeFileAtomic(kXferProfilePath, kXferProfileTmpPath, buf, static_cast<size_t>(len))) {
     return;
   }
   LOG_INF("XFER", "Saved write profile x3=%d", static_cast<int>(savedLevel + 1));

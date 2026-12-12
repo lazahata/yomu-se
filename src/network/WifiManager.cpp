@@ -112,9 +112,3 @@ void WifiManager::disconnect() {
   WiFi.disconnect(true /* wifioff */);
   WiFi.mode(WIFI_OFF);
 }
-
-bool WifiManager::isConnected() const { return WiFi.status() == WL_CONNECTED; }
-
-std::string WifiManager::localIP() const { return std::string(WiFi.localIP().toString().c_str()); }
-
-std::string WifiManager::ssid() const { return std::string(WiFi.SSID().c_str()); }

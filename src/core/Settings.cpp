@@ -71,23 +71,8 @@ void Settings::load() {
 bool Settings::save() const {
   Storage.ensureDirectoryExists(kDir);
   constexpr const char* kTmpPath = "/.yomu/settings.bin.tmp";
-  HalFile f = Storage.open(kTmpPath, O_WRONLY | O_CREAT | O_TRUNC);
-  if (!f) {
-    LOG_ERR("SET", "Could not write %s", kTmpPath);
-    return false;
-  }
-  const size_t n = f.write(this, sizeof(*this));
-  const bool flushed = n == sizeof(*this) && f.sync() && f.close();
-  f = HalFile();
-  if (!flushed) {
-    Storage.remove(kTmpPath);
-    LOG_ERR("SET", "Short settings write (%u of %u)", static_cast<unsigned>(n), static_cast<unsigned>(sizeof(*this)));
-    return false;
-  }
-  Storage.remove(kPath);
-  if (!Storage.rename(kTmpPath, kPath)) {
-    Storage.remove(kTmpPath);
-    LOG_ERR("SET", "Could not replace %s", kPath);
+  if (!Storage.writeFileAtomic(kPath, kTmpPath, this, sizeof(*this))) {
+    LOG_ERR("SET", "Could not save %s", kPath);
     return false;
   }
   LOG_DBG("SET", "Saved gyroOff=%u sleep=%u refresh=%u night=%u tilt=%u lang=%u last='%s'", gyroAutoOffSeconds,
@@ -95,20 +80,10 @@ bool Settings::save() const {
   return true;
 }
 
-namespace {
-unsigned long minutesToMs(const uint8_t minutes) {
-  if (minutes == 0) {
-    return 0;
-  }
-  return static_cast<unsigned long>(minutes) * 60UL * 1000UL;
-}
-}  // namespace
-
 unsigned long Settings::gyroAutoOffTimeoutMs() const {
-  if (gyroAutoOffSeconds == 0) {
-    return 0;
-  }
   return static_cast<unsigned long>(gyroAutoOffSeconds) * 1000UL;
 }
 
-unsigned long Settings::trueSleepTimeoutMs() const { return minutesToMs(trueSleepMinutes); }
+unsigned long Settings::trueSleepTimeoutMs() const {
+  return static_cast<unsigned long>(trueSleepMinutes) * 60UL * 1000UL;
+}

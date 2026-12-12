@@ -1,42 +1,41 @@
 #include "HalPowerManager.h"
 
-#include <BoardConfig.h>
 #include <Logging.h>
-#include <PowerManager.h>
 #include <WiFi.h>
+#include <driver/gpio.h>
 #include <esp_sleep.h>
-#include <soc/soc_caps.h>
-
-#include <cassert>
+#include <esp_system.h>
 
 #include "HalGPIO.h"
+#include "X3I2c.h"
+#include "X3Pins.h"
 
-HalPowerManager powerManager;  // Singleton instance
+HalPowerManager powerManager;
 
-// GPIO13 gates the X3 battery MOSFET.
-static constexpr gpio_num_t XTEINK_C3_GPIO13 = GPIO_NUM_13;
+namespace {
 
-void HalPowerManager::begin() {
-  if (BoardConfig::ACTIVE.batteryAdc >= 0) {
-    pinMode(BoardConfig::ACTIVE.batteryAdc, INPUT);
-  }
-  normalFreq = getCpuFrequencyMhz();
-  modeMutex = xSemaphoreCreateMutex();
-  assert(modeMutex != nullptr);
+constexpr uint8_t kBq27220SocReg = 0x2C;
+
+void holdPinLevel(const int8_t pin, const uint8_t level) {
+  const auto g = static_cast<gpio_num_t>(pin);
+  gpio_hold_dis(g);
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, level);
+  gpio_hold_en(g);
 }
 
-void HalPowerManager::setPowerSaving(bool enabled) {
-  if (normalFreq <= 0 || modeMutex == nullptr) {
-    return;  // invalid state
-  }
+}  // namespace
 
-  auto wifiMode = WiFi.getMode();
-  if (wifiMode != WIFI_MODE_NULL) {
-    // Wifi is active, force disabling power saving
+void HalPowerManager::begin() { normalFreq = getCpuFrequencyMhz(); }
+
+void HalPowerManager::setPowerSaving(bool enabled) {
+  if (normalFreq <= 0) {
+    return;
+  }
+  if (WiFi.getMode() != WIFI_MODE_NULL) {
     enabled = false;
   }
 
-  xSemaphoreTake(modeMutex, portMAX_DELAY);
   if (lockCount == 0 && enabled && !isLowPower) {
     LOG_DBG("PWR", "Going to low-power mode");
     if (setCpuFrequencyMhz(LOW_POWER_FREQ)) {
@@ -52,83 +51,54 @@ void HalPowerManager::setPowerSaving(bool enabled) {
       LOG_DBG("PWR", "Failed to set CPU frequency = %d MHz", normalFreq);
     }
   }
-  xSemaphoreGive(modeMutex);
 }
 
-void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
+void HalPowerManager::startDeepSleep(HalGPIO& /*gpio*/) const {
 #ifdef ENABLE_SERIAL_LOG
-  // Tear down HWCDC so the host sees a clean disconnect and the peripheral
-  // doesn't hold power domains that interfere with USB-powered GPIO wake.
   logSerial.end();
 #endif
 
-  // GPIO13 gates the battery MOSFET on the X3; driving it low is the battery
-  // power-off (the SDK wake source still handles USB power).
-  // Release any surviving pad hold first: hold_en survives deep sleep via
-  // the SDK's deepSleep() (esp_sleep_config_gpio_isolate +
-  // gpio_deep_sleep_hold_en), and a held pad silently ignores the drive.
-  gpio_hold_dis(XTEINK_C3_GPIO13);
-  gpio_set_direction(XTEINK_C3_GPIO13, GPIO_MODE_OUTPUT);
-  gpio_set_level(XTEINK_C3_GPIO13, 0);
-  gpio_hold_en(XTEINK_C3_GPIO13);
+  // Cut X3 battery MOSFET / SD rail (GPIO13 LOW) and keep EPD RST HIGH so the
+  // controller stays in deep sleep while rails settle.
+  holdPinLevel(x3::kEpdRst, HIGH);
+  holdPinLevel(x3::kSdPowerPin, LOW);
 
-  // Cut gated peripheral rails (SD/EPD/etc.) and hold their enables off
-  // through deep sleep so peripherals don't drain the battery. Must run after
-  // display.deepSleep() and Storage.shutdown() while rails are still up.
-  freeink::PowerManager::powerDownRailsForSleep();
+  // Wait for power button release so holding it does not immediately re-wake.
+  pinMode(x3::kBtnPower, INPUT_PULLUP);
+  while (digitalRead(x3::kBtnPower) == LOW) {
+    delay(50);
+  }
 
-  // Waits for the power button to be physically released (so holding it doesn't
-  // immediately wake the device again), then arms the wake source and sleeps.
-  freeink::PowerManager::deepSleepUntilPowerButton();
+  esp_deep_sleep_enable_gpio_wakeup(1ULL << x3::kBtnPower, ESP_GPIO_WAKEUP_GPIO_LOW);
+  esp_sleep_config_gpio_isolate();
+  gpio_deep_sleep_hold_en();
+  esp_deep_sleep_start();
+  esp_restart();
 }
 
 uint16_t HalPowerManager::getBatteryPercentage() const {
-  static const BatteryMonitor battery;
-  if (BoardConfig::ACTIVE.batteryGauge.gaugeAddr != 0) {
-    const unsigned long now = millis();
-    if (_batteryHasSample && (now - _batteryLastPollMs) < BATTERY_POLL_MS) {
-      return _batteryCachedPercent;
-    }
-
-    uint16_t percent = 0;
-    if (!battery.readPercentageChecked(percent)) {
-      return _batteryCachedPercent;
-    }
-    _batteryCachedPercent = percent;
-    _batteryLastPollMs = now;
-    _batteryHasSample = true;
+  const unsigned long now = millis();
+  if (_batteryHasSample && (now - _batteryLastPollMs) < BATTERY_POLL_MS) {
     return _batteryCachedPercent;
   }
 
-  // smooth the battery %.
-  if (_batteryCachedPercent == 0) {
-    _batteryCachedPercent = 10 * battery.readPercentage();
-  } else {
-    _batteryCachedPercent = (_batteryCachedPercent * 9 + battery.readPercentage() * 10) / 10;
+  uint16_t soc = 0;
+  if (!x3i2c::readReg16LE(x3::kAddrBq27220, kBq27220SocReg, soc)) {
+    return _batteryCachedPercent;
   }
-  return _batteryCachedPercent / 10;
+  _batteryCachedPercent = soc > 100 ? 100 : soc;
+  _batteryLastPollMs = now;
+  _batteryHasSample = true;
+  return _batteryCachedPercent;
 }
 
 HalPowerManager::Lock::Lock() {
-  if (powerManager.modeMutex == nullptr) {
-    valid = false;
-    return;
-  }
-  xSemaphoreTake(powerManager.modeMutex, portMAX_DELAY);
   ++powerManager.lockCount;
-  valid = true;
-  xSemaphoreGive(powerManager.modeMutex);
-  // Immediately restore normal CPU frequency if currently in low-power mode
   powerManager.setPowerSaving(false);
 }
 
 HalPowerManager::Lock::~Lock() {
-  if (!valid || powerManager.modeMutex == nullptr) {
-    return;
-  }
-  xSemaphoreTake(powerManager.modeMutex, portMAX_DELAY);
   if (powerManager.lockCount > 0) {
     --powerManager.lockCount;
   }
-  xSemaphoreGive(powerManager.modeMutex);
 }

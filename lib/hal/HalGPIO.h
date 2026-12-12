@@ -1,20 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
-#include <InputManager.h>
-
-// X3 display SPI. Shared with the SD card (MISO).
-#define EPD_SCLK 8
-#define EPD_MOSI 10
-#define EPD_CS 21
-#define EPD_DC 4
-#define EPD_RST 5
-#define EPD_BUSY 6
-#define SPI_MISO 7
-
-// TI BQ27220 Current(). X3 has no USB-detect GPIO, so charging current stands in.
-#define I2C_ADDR_BQ27220 0x55
-#define BQ27220_CUR_REG 0x0C
+#include <cstdint>
 
 class HalGPIO {
  public:
@@ -25,15 +12,12 @@ class HalGPIO {
   void begin();
   void update();
 
-  bool isPressed(uint8_t buttonIndex) const;
-  bool wasPressed(uint8_t buttonIndex) const;
-  bool wasAnyPressed() const;
-  bool wasReleased(uint8_t buttonIndex) const;
-  bool wasAnyReleased() const;
+  bool isPressed(uint8_t buttonIndex) const { return (_currentState & (1u << buttonIndex)) != 0; }
+  bool wasPressed(uint8_t buttonIndex) const { return (_pressedEvents & (1u << buttonIndex)) != 0; }
+  bool wasAnyPressed() const { return _pressedEvents != 0; }
+  bool wasReleased(uint8_t buttonIndex) const { return (_releasedEvents & (1u << buttonIndex)) != 0; }
+  bool wasAnyReleased() const { return _releasedEvents != 0; }
   unsigned long getPowerButtonHeldTime() const;
-
-  // Hold-time check after a power-button wake. False means go back to sleep.
-  bool verifyPowerButtonWakeup(uint16_t requiredDurationMs, bool shortPressAllowed);
 
   bool isUsbConnected() const;
 
@@ -49,7 +33,15 @@ class HalGPIO {
   static constexpr uint8_t BTN_POWER = 6;
 
  private:
-  InputManager inputMgr;
+  uint8_t readRawState() const;
+
+  uint8_t _currentState = 0;
+  uint8_t _lastState = 0;
+  uint8_t _pressedEvents = 0;
+  uint8_t _releasedEvents = 0;
+  unsigned long _lastDebounceMs = 0;
+  unsigned long _powerPressStartMs = 0;
+  unsigned long _powerPressFinishMs = 0;
 };
 
 extern HalGPIO gpio;

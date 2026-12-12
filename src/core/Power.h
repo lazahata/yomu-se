@@ -7,7 +7,6 @@ struct Settings;
 // not by individual screens.
 namespace power {
 void noteWakeHold();
-bool isWakeReleasePending();
 bool consumeWakeRelease(HalGPIO& gpio);
 void noteUserActivity(HalGPIO& gpio);
 // Latch a long power hold sampled outside the main loop (blocking panel BUSY
@@ -26,7 +25,7 @@ bool isShortPowerRelease(HalGPIO& gpio);
 // Any key press clears the lock and is still handled. A long power hold still
 // deep-sleeps.
 bool tiltLocked();
-bool maybeToggleTiltLock(HalGPIO& gpio);
+void maybeUnlockTilt(HalGPIO& gpio);
 // 8pt top-left marker on the current reader page. Call after a page blit
 // if tiltLocked() so the indicator is present when opening a book already locked.
 void paintGyroOffMarker();

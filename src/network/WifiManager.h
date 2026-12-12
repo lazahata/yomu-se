@@ -31,10 +31,6 @@ class WifiManager {
   ConnectState pollConnect();
   void disconnect();
 
-  bool isConnected() const;
-  std::string localIP() const;
-  std::string ssid() const;
-
  private:
   unsigned long connectStartMs = 0;
   unsigned long connectTimeoutMs = kConnectTimeoutMs;

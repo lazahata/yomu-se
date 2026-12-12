@@ -32,14 +32,9 @@ class XtchBook {
   bool isOpen() const { return opened; }
 
   uint16_t pageCount() const { return header.pageCount; }
-  uint16_t pageWidth() const { return defaultWidth; }
-  uint16_t pageHeight() const { return defaultHeight; }
   const char* title() const { return bookTitle; }
-  const char* author() const { return bookAuthor; }
   const char* path() const { return filepath; }
   xtch::Error lastError() const { return error; }
-
-  bool pageInfo(uint32_t pageIndex, xtch::PageInfo& info);
 
   // Header flag only; getChapters() parses once and caches.
   bool hasChapters() const { return chaptersAvailable; }
@@ -58,7 +53,6 @@ class XtchBook {
  private:
   char filepath[512]{};
   char bookTitle[128]{};
-  char bookAuthor[64]{};
   HalFile file;
   xtch::Header header{};
   uint16_t defaultWidth = 0;

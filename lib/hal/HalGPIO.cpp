@@ -1,126 +1,102 @@
-#include <HalGPIO.h>
+#include "HalGPIO.h"
+
 #include <SPI.h>
-#include <Wire.h>
-#include <XteinkDetect.h>
 #include <esp_sleep.h>
 
-// Global HalGPIO instance
+#include <climits>
+
+#include "HalDisplay.h"
+#include "X3I2c.h"
+#include "X3Pins.h"
+
 HalGPIO gpio;
 
-namespace X3GPIO {
+namespace {
 
-void ensureWire() {
-  static bool initialized = false;
-  if (initialized) {
-    return;
-  }
-  const auto& g = BoardConfig::ACTIVE.batteryGauge;
-  if (g.i2cSda >= 0 && g.i2cScl >= 0) {
-    Wire.begin(g.i2cSda, g.i2cScl, g.i2cHz ? g.i2cHz : 400000);
-    initialized = true;
-  }
-}
+constexpr int kAdcNoButton = 3900;
+constexpr int kAdcRanges1[] = {kAdcNoButton, 3100, 2090, 750, INT32_MIN};
+constexpr int kAdcRanges2[] = {kAdcNoButton, 1120, INT32_MIN};
+constexpr unsigned long kDebounceDelayMs = 5;
 
-bool readI2CReg16LE(uint8_t addr, uint8_t reg, uint16_t* outValue) {
-  ensureWire();
-  Wire.beginTransmission(addr);
-  Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) {
-    return false;
-  }
-  if (Wire.requestFrom(addr, static_cast<uint8_t>(2), static_cast<uint8_t>(true)) < 2) {
-    while (Wire.available()) {
-      Wire.read();
+constexpr uint8_t kBq27220CurrentReg = 0x0C;
+
+int buttonFromAdc(const int adcValue, const int ranges[], const int count) {
+  for (int i = 0; i < count; ++i) {
+    if (ranges[i + 1] < adcValue && adcValue <= ranges[i]) {
+      return i;
     }
-    return false;
   }
-  const uint8_t lo = Wire.read();
-  const uint8_t hi = Wire.read();
-  *outValue = (static_cast<uint16_t>(hi) << 8) | lo;
-  return true;
+  return -1;
 }
 
-bool readBQ27220CurrentMA(int16_t* outCurrent) {
-  uint16_t raw = 0;
-  if (!readI2CReg16LE(I2C_ADDR_BQ27220, BQ27220_CUR_REG, &raw)) {
-    return false;
-  }
-  *outCurrent = static_cast<int16_t>(raw);
-  return true;
-}
-
-}  // namespace X3GPIO
+}  // namespace
 
 void HalGPIO::begin() {
-  BoardConfig::selectDevice(BoardConfig::Board::XteinkX3);
+  // Probe panel controller (UC8253 vs UC8279d) before SPI owns the display pins.
+  display.detectPanel();
 
-  // Per-batch panel (UC8253 / UC8279). Probe before SPI owns the display pins.
-  freeink::applyXteinkDisplayController();
-  if (BoardConfig::ACTIVE.displayController == BoardConfig::DisplayController::UC8279) {
-    BoardConfig::selectDevice(BoardConfig::Board::XteinkX3Uc8279);
-  }
-  // Boot default for the shared display/SD SPI bus (exact 80 MHz / 8 APB
-  // divider). FileTransferServer's WritePacer may adjust this per card during
-  // uploads and restores it when stopping.
-  BoardConfig::ACTIVE.sd.spiHz = 10000000;
-  SPI.begin(EPD_SCLK, SPI_MISO, EPD_MOSI, EPD_CS);
-  inputMgr.begin();
+  SPI.begin(x3::kSpiSclk, x3::kSpiMiso, x3::kSpiMosi, x3::kEpdCs);
+
+  pinMode(x3::kBtnAdc1, INPUT);
+  pinMode(x3::kBtnAdc2, INPUT);
+  pinMode(x3::kBtnPower, INPUT_PULLUP);
+  analogSetAttenuation(ADC_11db);
 }
 
-void HalGPIO::update() { inputMgr.update(); }
+uint8_t HalGPIO::readRawState() const {
+  uint8_t state = 0;
 
-bool HalGPIO::isPressed(uint8_t buttonIndex) const { return inputMgr.isPressed(buttonIndex); }
-
-bool HalGPIO::wasPressed(uint8_t buttonIndex) const { return inputMgr.wasPressed(buttonIndex); }
-
-bool HalGPIO::wasAnyPressed() const { return inputMgr.wasAnyPressed(); }
-
-bool HalGPIO::wasReleased(uint8_t buttonIndex) const { return inputMgr.wasReleased(buttonIndex); }
-
-bool HalGPIO::wasAnyReleased() const { return inputMgr.wasAnyReleased(); }
-
-unsigned long HalGPIO::getPowerButtonHeldTime() const { return inputMgr.getPowerButtonHeldTime(); }
-
-bool HalGPIO::verifyPowerButtonWakeup(uint16_t requiredDurationMs, bool shortPressAllowed) {
-  if (shortPressAllowed) {
-    // Fast path - no duration check needed
-    return true;
+  const int b1 = buttonFromAdc(analogRead(x3::kBtnAdc1), kAdcRanges1, 4);
+  if (b1 >= 0) {
+    state |= static_cast<uint8_t>(1u << b1);
   }
-  // TODO: Intermittent edge case remains: a single tap followed by another single tap
-  // can still power on the device. Tighten wake debounce/state handling here.
-
-  // Calibrate: subtract boot time already elapsed, assuming button held since boot.
-  const unsigned long calibration = millis();
-  const unsigned long calibratedDuration = (calibration < requiredDurationMs) ? (requiredDurationMs - calibration) : 1;
-
-  const auto start = millis();
-  inputMgr.update();
-  // inputMgr.isPressed() may take up to ~500ms to return correct state
-  while (!inputMgr.isPressed(BTN_POWER) && millis() - start < 1000) {
-    delay(10);
-    inputMgr.update();
+  const int b2 = buttonFromAdc(analogRead(x3::kBtnAdc2), kAdcRanges2, 2);
+  if (b2 >= 0) {
+    state |= static_cast<uint8_t>(1u << (b2 + 4));
   }
-  if (inputMgr.isPressed(BTN_POWER)) {
-    do {
-      delay(10);
-      inputMgr.update();
-    } while (inputMgr.isPressed(BTN_POWER) && inputMgr.getPowerButtonHeldTime() < calibratedDuration);
-    if (inputMgr.getPowerButtonHeldTime() < calibratedDuration) {
-      return false;
+  if (digitalRead(x3::kBtnPower) == LOW) {
+    state |= static_cast<uint8_t>(1u << BTN_POWER);
+  }
+  return state;
+}
+
+void HalGPIO::update() {
+  const unsigned long now = millis();
+  _pressedEvents = 0;
+  _releasedEvents = 0;
+
+  const uint8_t state = readRawState();
+  if (state != _lastState) {
+    _lastDebounceMs = now;
+    _lastState = state;
+  }
+
+  if ((now - _lastDebounceMs) > kDebounceDelayMs && state != _currentState) {
+    _pressedEvents = static_cast<uint8_t>(state & ~_currentState);
+    _releasedEvents = static_cast<uint8_t>(_currentState & ~state);
+    if (_pressedEvents & (1u << BTN_POWER)) {
+      _powerPressStartMs = now;
     }
-  } else {
-    return false;
+    if (_releasedEvents & (1u << BTN_POWER)) {
+      _powerPressFinishMs = now;
+    }
+    _currentState = state;
   }
-  return true;
+}
+
+unsigned long HalGPIO::getPowerButtonHeldTime() const {
+  if (isPressed(BTN_POWER)) {
+    return millis() - _powerPressStartMs;
+  }
+  return _powerPressFinishMs - _powerPressStartMs;
 }
 
 bool HalGPIO::isUsbConnected() const {
-  // Infer USB/charging via BQ27220 Current() register (0x0C, signed mA).
-  // Positive current means charging.
+  // Infer USB/charging via BQ27220 Current() register (0x0C, signed mA > 0).
   for (uint8_t attempt = 0; attempt < 2; ++attempt) {
-    int16_t currentMa = 0;
-    if (X3GPIO::readBQ27220CurrentMA(&currentMa)) {
-      return currentMa > 0;
+    uint16_t raw = 0;
+    if (x3i2c::readReg16LE(x3::kAddrBq27220, kBq27220CurrentReg, raw)) {
+      return static_cast<int16_t>(raw) > 0;
     }
     delay(2);
   }
@@ -130,7 +106,6 @@ bool HalGPIO::isUsbConnected() const {
 HalGPIO::WakeupReason HalGPIO::getWakeupReason() const {
   const auto wakeupCause = esp_sleep_get_wakeup_cause();
   const auto resetReason = esp_reset_reason();
-
   const bool usbConnected = isUsbConnected();
 
   if (resetReason == ESP_RST_DEEPSLEEP &&

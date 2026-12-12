@@ -1,7 +1,5 @@
 #include "Logging.h"
 
-#include <BoardConfig.h>
-#include <esp_rom_sys.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/portmacro.h>
 
@@ -72,16 +70,9 @@ void logPrintf(const char* level, const char* origin, const char* format, ...) {
     }
   }
   va_end(args);
-#if FREEINK_LOG_TRANSPORT == FREEINK_LOG_TRANSPORT_ROM_PRINTF
-  // IDF/ROM console path for boards monitored over USB-Serial-JTAG, where the
-  // HWCDC `operator bool` reads false under `pio device monitor` and logs would
-  // otherwise be silently dropped (e.g. Sticky).
-  esp_rom_printf("%s", buf);
-#else
   if (logSerial) {
     logSerial.print(buf);
   }
-#endif
   addToLogRingBuffer(buf);
   // INF and ERR. urgent is ERR only; the sink flushes those and buffers the rest.
   if (logSink && level[0] != 'D') {

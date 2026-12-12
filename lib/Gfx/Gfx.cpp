@@ -4,7 +4,6 @@
 #include <Utf8.h>
 
 #include <cassert>
-#include <cstring>
 
 Gfx::Gfx(HalDisplay& display) : panel(display) {}
 
@@ -14,43 +13,42 @@ void Gfx::begin() {
   panelWidth = panel.getDisplayWidth();
   panelHeight = panel.getDisplayHeight();
   panelWidthBytes = panel.getDisplayWidthBytes();
-  // Panel is landscape; logical coordinates are portrait.
   logicalWidth = panelHeight;
   logicalHeight = panelWidth;
   LOG_INF("GFX", "Panel %ux%u, logical %dx%d", panelWidth, panelHeight, logicalWidth, logicalHeight);
 }
 
-void Gfx::insertFont(const int id, const EpdFontFamily* family) {
+void Gfx::insertFont(const int id, const EpdFont* font) {
   for (auto& slot : fonts) {
-    if (slot.family == nullptr || slot.id == id) {
+    if (slot.font == nullptr || slot.id == id) {
       slot.id = id;
-      slot.family = family;
+      slot.font = font;
       return;
     }
   }
   LOG_ERR("GFX", "Font table full, dropped id %d", id);
 }
 
-const EpdFontFamily* Gfx::font(const int id) const {
+const EpdFont* Gfx::font(const int id) const {
   for (const auto& slot : fonts) {
-    if (slot.family && slot.id == id) {
-      return slot.family;
+    if (slot.font && slot.id == id) {
+      return slot.font;
     }
   }
   return nullptr;
 }
 
-void Gfx::setFallbackFont(const EpdFontFamily* family) { fallbackFont = family; }
+void Gfx::setFallbackFont(const EpdFont* font) { fallbackFont = font; }
 
-const EpdFontFamily* Gfx::faceFor(const int fontId, const uint32_t cp, const EpdFontFamily::Style style) const {
-  const EpdFontFamily* family = font(fontId);
-  if (family && family->hasCodepoint(cp, style)) {
-    return family;
+const EpdFont* Gfx::faceFor(const int fontId, const uint32_t cp) const {
+  const EpdFont* primary = font(fontId);
+  if (primary && primary->hasCodepoint(cp)) {
+    return primary;
   }
-  if (fallbackFont && fallbackFont->hasCodepoint(cp, style)) {
+  if (fallbackFont && fallbackFont->hasCodepoint(cp)) {
     return fallbackFont;
   }
-  return family;
+  return primary;
 }
 
 void Gfx::blitGlyph(const EpdFontData* data, const EpdGlyph* glyph, const int gx0, const int gy0, const bool black) {
@@ -71,7 +69,6 @@ void Gfx::blitGlyph(const EpdFontData* data, const EpdGlyph* glyph, const int gx
 }
 
 void Gfx::toPanel(const int x, const int y, int& phyX, int& phyY) const {
-  // Portrait logical (W=panelH, H=panelW) → panel, 90° clockwise.
   phyX = y;
   phyY = static_cast<int>(panelHeight) - 1 - x;
 }
@@ -122,67 +119,64 @@ void Gfx::fillRect(int x, int y, int w, int h, const bool black) {
   }
 }
 
-void Gfx::drawText(const int fontId, const int x, const int y, const char* text, const bool black,
-                   const EpdFontFamily::Style style) {
+void Gfx::drawText(const int fontId, const int x, const int y, const char* text, const bool black) {
   if (!text || *text == '\0') {
     return;
   }
-  const EpdFontFamily* family = font(fontId);
-  if (!family) {
+  const EpdFont* primary = font(fontId);
+  if (!primary) {
     LOG_ERR("GFX", "Font %d missing", fontId);
     return;
   }
-  const int yPos = y + family->getData(style)->ascender;
+  const int yPos = y + primary->data->ascender;
   int cursorX = x;
   int32_t prevAdvanceFP = 0;
   uint32_t prevCp = 0;
-  const EpdFontFamily* prevFace = nullptr;
+  const EpdFont* prevFace = nullptr;
   const char* cursor = text;
   uint32_t cp = 0;
   while ((cp = utf8NextCodepoint(reinterpret_cast<const uint8_t**>(&cursor)))) {
     if (utf8IsCombiningMark(cp)) {
       continue;
     }
-    cp = family->applyLigatures(cp, cursor, style);
-    const EpdFontFamily* face = faceFor(fontId, cp, style);
+    cp = primary->applyLigatures(cp, cursor);
+    const EpdFont* face = faceFor(fontId, cp);
     if (prevCp != 0) {
-      const int8_t kern = (face == prevFace && face) ? face->getKerning(prevCp, cp, style) : 0;
+      const int8_t kern = (face == prevFace && face) ? face->getKerning(prevCp, cp) : 0;
       cursorX += fp4::toPixel(prevAdvanceFP + kern);
     }
-    const EpdGlyph* glyph = face ? face->getGlyph(cp, style) : nullptr;
+    const EpdGlyph* glyph = face ? face->getGlyph(cp) : nullptr;
     prevAdvanceFP = glyph ? glyph->advanceX : 0;
     if (glyph) {
-      blitGlyph(face->getData(style), glyph, cursorX + glyph->left, yPos - glyph->top, black);
+      blitGlyph(face->data, glyph, cursorX + glyph->left, yPos - glyph->top, black);
     }
     prevCp = cp;
     prevFace = face;
   }
 }
 
-int Gfx::drawCodepoint(const int fontId, const int x, const int y, const uint32_t cp, const bool black,
-                       const EpdFontFamily::Style style) {
-  const EpdFontFamily* family = font(fontId);
-  const EpdFontFamily* face = faceFor(fontId, cp, style);
-  if (!family || !face || !face->hasCodepoint(cp, style)) {
+int Gfx::drawCodepoint(const int fontId, const int x, const int y, const uint32_t cp, const bool black) {
+  const EpdFont* primary = font(fontId);
+  const EpdFont* face = faceFor(fontId, cp);
+  if (!primary || !face || !face->hasCodepoint(cp)) {
     return 0;
   }
-  const EpdGlyph* glyph = face->getGlyph(cp, style);
+  const EpdGlyph* glyph = face->getGlyph(cp);
   if (!glyph) {
     return 0;
   }
-  blitGlyph(face->getData(style), glyph, x + glyph->left, y + family->getData(style)->ascender - glyph->top, black);
+  blitGlyph(face->data, glyph, x + glyph->left, y + primary->data->ascender - glyph->top, black);
   return fp4::toPixel(glyph->advanceX);
 }
 
-void Gfx::drawCenteredText(const int fontId, const int y, const char* text, const bool black,
-                           const EpdFontFamily::Style style) {
-  const int w = textWidth(fontId, text, style);
-  drawText(fontId, (logicalWidth - w) / 2, y, text, black, style);
+void Gfx::drawCenteredText(const int fontId, const int y, const char* text, const bool black) {
+  const int w = textWidth(fontId, text);
+  drawText(fontId, (logicalWidth - w) / 2, y, text, black);
 }
 
-int Gfx::textWidth(const int fontId, const char* text, const EpdFontFamily::Style style) const {
-  const EpdFontFamily* family = font(fontId);
-  if (!family || !text) {
+int Gfx::textWidth(const int fontId, const char* text) const {
+  const EpdFont* primary = font(fontId);
+  if (!primary || !text) {
     return 0;
   }
   int minX = 0;
@@ -191,20 +185,20 @@ int Gfx::textWidth(const int fontId, const char* text, const EpdFontFamily::Styl
   int lastBaseX = 0;
   int32_t prevAdvanceFP = 0;
   uint32_t prevCp = 0;
-  const EpdFontFamily* prevFace = nullptr;
+  const EpdFont* prevFace = nullptr;
   const char* cursor = text;
   uint32_t cp = 0;
   while ((cp = utf8NextCodepoint(reinterpret_cast<const uint8_t**>(&cursor)))) {
     if (utf8IsCombiningMark(cp)) {
       continue;
     }
-    cp = family->applyLigatures(cp, cursor, style);
-    const EpdFontFamily* face = faceFor(fontId, cp, style);
+    cp = primary->applyLigatures(cp, cursor);
+    const EpdFont* face = faceFor(fontId, cp);
     if (prevCp != 0) {
-      const int8_t kern = (face == prevFace && face) ? face->getKerning(prevCp, cp, style) : 0;
+      const int8_t kern = (face == prevFace && face) ? face->getKerning(prevCp, cp) : 0;
       lastBaseX += fp4::toPixel(prevAdvanceFP + kern);
     }
-    const EpdGlyph* glyph = face ? face->getGlyph(cp, style) : nullptr;
+    const EpdGlyph* glyph = face ? face->getGlyph(cp) : nullptr;
     if (glyph) {
       const int gx0 = lastBaseX + glyph->left;
       const int gx1 = gx0 + glyph->width;
@@ -213,12 +207,8 @@ int Gfx::textWidth(const int fontId, const char* text, const EpdFontFamily::Styl
         maxX = gx1;
         any = true;
       } else {
-        if (gx0 < minX) {
-          minX = gx0;
-        }
-        if (gx1 > maxX) {
-          maxX = gx1;
-        }
+        if (gx0 < minX) minX = gx0;
+        if (gx1 > maxX) maxX = gx1;
       }
       prevAdvanceFP = glyph->advanceX;
     } else {
@@ -231,11 +221,8 @@ int Gfx::textWidth(const int fontId, const char* text, const EpdFontFamily::Styl
 }
 
 int Gfx::lineHeight(const int fontId) const {
-  const EpdFontFamily* family = font(fontId);
-  if (!family) {
-    return 16;
-  }
-  return family->getData()->advanceY;
+  const EpdFont* primary = font(fontId);
+  return primary ? primary->data->advanceY : 16;
 }
 
 void Gfx::present(const HalDisplay::RefreshMode mode) { panel.displayBuffer(mode); }

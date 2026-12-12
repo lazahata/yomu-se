@@ -66,14 +66,6 @@ void IRAM_ATTR __wrap_panic_print_backtrace(const void* frame, int core) {
     panicStack[i].sp = 0;
   }
 
-#if !__riscv
-  if (panicCaptureMarker != PANIC_CAPTURE_MAGIC) {
-    panicMessage[0] = '\0';
-  }
-  panicCaptureMarker = PANIC_CAPTURE_MAGIC;
-  __real_panic_print_backtrace(frame, core);
-  return;
-#else
   // Copied from components/esp_system/port/arch/riscv/panic_arch.c
   uint32_t sp = (uint32_t)((RvExcFrame*)frame)->sp;
   if ((sp & 3u) == 0) {
@@ -103,7 +95,6 @@ void IRAM_ATTR __wrap_panic_print_backtrace(const void* frame, int core) {
   panicCaptureMarker = PANIC_CAPTURE_MAGIC;
 
   __real_panic_print_backtrace(frame, core);
-#endif
 }
 }
 

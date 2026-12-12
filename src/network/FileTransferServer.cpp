@@ -915,22 +915,8 @@ bool FileTransferServer::writeMeta() {
     return false;
   }
   const std::string tmpPath = metaTmpFor(upload.destPath);
-  HalFile tmp = Storage.open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
-  if (!tmp) {
-    LOG_ERR("XFER", "Failed to open %s", tmpPath.c_str());
-    return false;
-  }
-  const bool wrote = tmp.write(line, static_cast<size_t>(n)) == static_cast<size_t>(n) && tmp.sync() && tmp.close();
-  tmp = HalFile();
-  if (!wrote) {
-    Storage.remove(tmpPath.c_str());
-    LOG_ERR("XFER", "Failed to write %s", tmpPath.c_str());
-    return false;
-  }
-  Storage.remove(upload.metaPath.c_str());
-  if (!Storage.rename(tmpPath.c_str(), upload.metaPath.c_str())) {
-    Storage.remove(tmpPath.c_str());
-    LOG_ERR("XFER", "Failed to replace %s", upload.metaPath.c_str());
+  if (!Storage.writeFileAtomic(upload.metaPath.c_str(), tmpPath.c_str(), line, static_cast<size_t>(n))) {
+    LOG_ERR("XFER", "Failed to save %s", upload.metaPath.c_str());
     return false;
   }
   upload.metaReceived = upload.received;
