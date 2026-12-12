@@ -5,7 +5,6 @@
 #include <Gfx.h>
 #include <HalClock.h>
 #include <HalDisplay.h>
-#include <HalFrontlight.h>
 #include <HalGPIO.h>
 #include <HalPowerManager.h>
 #include <HalStorage.h>
@@ -139,7 +138,6 @@ void setup() {
   settings.load();
   uiText::apply();
   wifiCredentials.load();
-  Frontlight.begin(0, 0, false);
 
   bool recoveryFirmware = false;
   switch (wakeupReason) {

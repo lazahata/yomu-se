@@ -66,6 +66,9 @@ bool HalStorage::remount(const uint32_t spiHz, const bool powerCycle) {
     return true;
   };
 
+  if (!powerCycle && SDCard.ready()) {
+    SDCard.syncFilesystem();
+  }
   if (spiHz != 0) {
     BoardConfig::ACTIVE.sd.spiHz = spiHz;
   }

@@ -14,7 +14,8 @@ lib/hal               hardware wrappers
 lib/Gfx               portrait framebuffer + UI text
 lib/Xtch              XTC container + page blit
 lib/EpdFont           Ubuntu + JP UI fonts
-freeink-sdk/          display and board support
+lib/                  vendored display and board drivers
+freeink-sdk/          upstream reference submodule (not a build dependency)
 ```
 
 Settings and per-book progress live in `/.yomu` on the SD card. A card that still has `/.crossxtch` is renamed to `/.yomu` on boot.
@@ -48,8 +49,4 @@ GitHub Actions builds `yomu-x3.bin` and attaches it to a GitHub Release for that
 
 Optional `platformio.local.ini` for a local upload port (gitignored).
 
-`freeink-sdk/` is a submodule.
-
-```bash
-git submodule update --init --recursive
-```
+`freeink-sdk/` is an optional reference submodule (not needed to build).
