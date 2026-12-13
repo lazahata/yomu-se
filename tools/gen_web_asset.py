@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gzip src/network/html/file_manager.html into a PROGMEM C++ header.
+"""Gzip src/network/html/file_manager.html into a C++ header.
 
 Runs automatically as a PlatformIO pre-build script (extra_scripts) and can
 also be invoked directly with python3.

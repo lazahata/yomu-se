@@ -42,7 +42,6 @@ class HttpServer {
   bool hasHeader(const char* name) const;
   std::string header(const char* name) const;
   int64_t contentLength() const { return reqContentLength; }
-  int clientFd() const { return activeFd; }
 
   // Response building.
   void sendHeader(const char* name, const char* value);
@@ -51,7 +50,6 @@ class HttpServer {
 
   bool beginChunked(int status, const char* contentType);
   bool sendChunk(const char* data, size_t len);
-  bool sendChunk(const char* str);
   bool endChunked();
 
   bool beginStream(int status, const char* contentType, uint64_t totalLength);

@@ -20,14 +20,6 @@ typedef struct {
 } EpdGlyph;
 
 typedef struct {
-  uint32_t compressedOffset;
-  uint32_t compressedSize;
-  uint32_t uncompressedSize;
-  uint16_t glyphCount;
-  uint32_t firstGlyphIndex;
-} EpdFontGroup;
-
-typedef struct {
   uint32_t first;
   uint32_t last;
   uint32_t offset;
@@ -50,11 +42,6 @@ typedef struct {
   uint32_t intervalCount;
   uint8_t advanceY;
   int ascender;
-  int descender;
-  bool is2Bit;
-  const EpdFontGroup* groups;
-  uint16_t groupCount;
-  const uint16_t* glyphToGroup;
   const EpdKernClassEntry* kernLeftClasses;
   const EpdKernClassEntry* kernRightClasses;
   const int8_t* kernMatrix;  // 4.4 fixed-point pixels

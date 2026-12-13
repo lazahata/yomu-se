@@ -20,7 +20,6 @@ idf_component_register(
         hal
         lwip
         mbedtls
-        nvs_flash
         spi_flash
 )
 

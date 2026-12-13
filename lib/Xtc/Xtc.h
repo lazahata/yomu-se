@@ -19,7 +19,7 @@ class XtcBook {
   ~XtcBook();
 
   // Allocate the decoded-page scratch buffer from a still-contiguous heap.
-  // Call from setup() before display.begin() so the framebuffer cannot split
+  // Call from appSetup() before display.begin() so the framebuffer cannot split
   // the heap underneath it. loadPageData() grows it lazily if this is skipped.
   static bool reserveScratchBuffers(uint16_t maxWidth, uint16_t maxHeight);
 

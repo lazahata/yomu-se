@@ -304,8 +304,6 @@ bool HttpServer::sendChunk(const char* data, const size_t len) {
   return xfer::writeAll(activeFd, reinterpret_cast<const uint8_t*>("\r\n"), 2);
 }
 
-bool HttpServer::sendChunk(const char* str) { return str ? sendChunk(str, strlen(str)) : true; }
-
 bool HttpServer::endChunked() {
   if (activeFd < 0) return false;
   return xfer::writeAll(activeFd, reinterpret_cast<const uint8_t*>("0\r\n\r\n"), 5);

@@ -13,7 +13,7 @@ class MappedInput {
   void update();
   bool wasReleased(Button button) const;
 
-  // Call once from setup() after display.begin().
+  // Call once from appSetup() after display.begin().
   static void installBusyWaitPoll();
 
   void resetPendingPageTaps();

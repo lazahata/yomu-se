@@ -9,4 +9,3 @@ Copied files retain their original copyright.
 - jp_12 is generated from Noto Sans JP Medium (SIL Open Font License 1.1),
   covering Jōyō kanji, kana, and CJK punctuation for UI text. Extra simplified
   Chinese UI ideographs are taken from Noto Sans SC Medium (OFL 1.1).
-- freeink-sdk is an optional reference submodule (MIT; not a build dependency).

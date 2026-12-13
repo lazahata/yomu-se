@@ -6,10 +6,8 @@
 
 #include "HalStorage.h"
 #include "Logging.h"
-#include "esp_debug_helpers.h"
 #include "esp_memory_utils.h"
 #include "esp_private/esp_cpu_internal.h"
-#include "esp_private/esp_system_attr.h"
 #include "esp_private/panic_internal.h"
 
 #include <cinttypes>

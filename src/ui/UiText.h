@@ -23,7 +23,7 @@
   X(updateFirmware, "Update firmware", "ファームウェア更新", "更新固件")                                              \
   X(serverStartFailed, "Could not start server", "サーバーを開始できません", "无法启动服务器")                        \
   X(networkSsid, "Network: %s", "ネットワーク: %s", "网络: %s")                                                        \
-  X(browserHint, "Browser: books, fonts, updates", "ブラウザ: 本・フォント・更新", "浏览器: 书籍、字体、更新")         \
+  X(browserHint, "Browser: books, updates", "ブラウザ: 本・更新", "浏览器: 书籍、更新")                               \
   X(backToStop, "Back to stop", "戻るで停止", "返回以停止")                                                           \
   X(noBinFiles, "No .bin files", ".binがありません", "没有.bin文件")                                                   \
   X(noBooks, "No books", "本がありません", "没有书籍")                                                                \

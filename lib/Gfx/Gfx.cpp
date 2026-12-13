@@ -52,7 +52,7 @@ const EpdFont* Gfx::faceFor(const int fontId, const uint32_t cp) const {
 }
 
 void Gfx::blitGlyph(const EpdFontData* data, const EpdGlyph* glyph, const int gx0, const int gy0, const bool black) {
-  if (!data || !data->bitmap || data->is2Bit || !glyph || glyph->width <= 0 || glyph->height <= 0) {
+  if (!data || !data->bitmap || !glyph || glyph->width <= 0 || glyph->height <= 0) {
     return;
   }
   const uint8_t* bitmap = &data->bitmap[glyph->dataOffset];

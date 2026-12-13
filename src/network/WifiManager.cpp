@@ -7,7 +7,6 @@
 #include <esp_netif.h>
 #include <esp_wifi.h>
 #include <lwip/ip4_addr.h>
-#include <nvs_flash.h>
 
 #include <cstdio>
 #include <cstring>
@@ -83,16 +82,7 @@ void WifiManager::onEvent(void* arg, const char* base, const int32_t id, void* d
 
 bool WifiManager::ensureStarted() {
   if (!initialized) {
-    esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-      (void)nvs_flash_erase();
-      err = nvs_flash_init();
-    }
-    if (err != ESP_OK) {
-      LOG_ERR("WIFI", "nvs_flash_init failed (%d)", static_cast<int>(err));
-      return false;
-    }
-    err = esp_netif_init();
+    esp_err_t err = esp_netif_init();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
       LOG_ERR("WIFI", "esp_netif_init failed (%d)", static_cast<int>(err));
       return false;

@@ -11,7 +11,7 @@ namespace WifiSession {
 // Free the reader scratch buffers. Call once when entering the Wi-Fi flow.
 void begin();
 
-// Disconnect STA and reboot. setup() reserves the reader buffers from a
+// Disconnect STA and reboot. appSetup() reserves the reader buffers from a
 // clean heap and lands on Home. Does not return.
 [[noreturn]] void end(Gfx& gfx);
 

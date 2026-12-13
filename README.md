@@ -19,7 +19,6 @@ lib/EpdFont           Ubuntu + JP UI fonts
 lib/Utf8              UTF-8 decoding helpers
 lib/Logging           serial + RTC ring-buffer logging
 lib/Memory            no-throw unique_ptr helpers
-freeink-sdk/          upstream reference submodule (not a build dependency)
 ```
 
 Settings and per-book progress live in `/.yomu` on the SD card. A card that still has `/.crossxtch` is renamed to `/.yomu` on boot.
@@ -52,5 +51,3 @@ git push origin v0.1.0
 GitHub Actions builds `yomu-x3.bin` and attaches it to a GitHub Release for that tag.
 
 Optional `platformio.local.ini` for a local upload port (gitignored).
-
-`freeink-sdk/` is an optional reference submodule (not needed to build).

@@ -1,7 +1,5 @@
 #include "X3Spi.h"
 
-#include <cstring>
-
 #include "X3Pins.h"
 
 namespace x3spi {

@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-// Shared I2C bus helpers for the X3's BQ27220, DS3231, and QMI8658 on Wire.
+// Shared I2C bus helpers for the X3's BQ27220, DS3231, and QMI8658.
 namespace x3i2c {
 
 void ensureBus();
