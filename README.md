@@ -9,7 +9,7 @@ src/main.cpp          boot + loop
 src/app/              settings, book progress, input, power, SD log, Wi-Fi session
 src/ui/               screen stack, shared widgets, localized UI text
 src/update/           SD firmware image verification + OTA flashing
-src/network/          Wi-Fi join, HTTP file transfer, resumable uploads, clock sync
+src/network/          Wi-Fi join, HTTP file transfer, resumable uploads
 src/screens/          home, browser, reader, chapters, page jump, wifi, transfer, keyboard, language, settings, update
 src/platform/         chip workarounds
 lib/hal               X3 hardware drivers (UC8253/UC8279 display, SPI SD, ADC buttons, BQ27220, DS3231, QMI8658, deep sleep)

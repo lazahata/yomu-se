@@ -24,6 +24,10 @@ struct Settings {
   // UTC offset in 15-minute steps: 0 = UTC-12, 48 = UTC+0, 104 = UTC+14.
   static constexpr uint8_t kUtcOffsetBias = 48;
   static constexpr uint8_t kUtcOffsetMax = 104;
+  // clockHasBeenSynced: 0 = unset, 1 = auto-synced from browser, 2 = manually chosen.
+  static constexpr uint8_t kClockTzUnset = 0;
+  static constexpr uint8_t kClockTzAuto = 1;
+  static constexpr uint8_t kClockTzManual = 2;
 
   template <size_t N>
   static bool isValidOption(const uint8_t value, const uint8_t (&options)[N]) {
@@ -53,10 +57,10 @@ struct Settings {
   uint8_t tiltPageTurn = 0;  // 0 = off, 1 = on (flick either direction pages forward)
   char lastBookPath[200]{};
   uint8_t trueSleepMinutes = kSleepNone;  // deep sleep; see kSleep*
-  uint8_t clockHasBeenSynced = 0;  // set once timezone has been looked up or manually set
+  uint8_t clockHasBeenSynced = kClockTzUnset;  // kClockTzUnset / kClockTzAuto / kClockTzManual
   uint8_t clockUtcOffsetQ = kUtcOffsetBias;
-  uint16_t ntpSyncYear = 0;        // UTC year of last NTP; 0 = never
-  uint8_t ntpSyncMonth = 0;        // 1-12; NTP at most once per calendar month
+  uint16_t ntpSyncYear = 0;   // unused; kept so a v9 settings.bin does not shift
+  uint8_t ntpSyncMonth = 0;   // unused; kept so a v9 settings.bin does not shift
   char fontFile[80]{};             // unused; kept so a v9 settings.bin does not shift
   uint8_t language = kLanguageUnset;  // kLanguageEnglish/Japanese/Chinese; unset until first pick
 

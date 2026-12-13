@@ -183,7 +183,9 @@ button.danger:hover { color: var(--bad); border-color: var(--bad); }
   gap: 12px;
   align-items: center;
   padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
 }
+.setting:last-child { border-bottom: 0; }
 select {
   font-family: var(--mono);
   font-size: 12px;
@@ -233,6 +235,13 @@ footer {
   </section>
   <section class="panel" style="margin-top:16px">
     <div class="panel-head">Device</div>
+    <div class="setting">
+      <div class="meta">
+        <div class="name">Clock</div>
+        <div class="sub" id="clockSub">Syncing with browser…</div>
+      </div>
+      <button class="ghost" id="syncClock">Sync now</button>
+    </div>
     <div class="setting">
       <div class="meta">
         <div class="name">Timezone</div>
@@ -886,34 +895,101 @@ function tzLabel(q) {
   return "UTC" + sign + Math.floor(abs / 60) + ":" + String(abs % 60).padStart(2, "0");
 }
 
+function browserOffsetQ() {
+  const q = Math.round(-new Date().getTimezoneOffset() / 15) + 48;
+  return Math.max(0, Math.min(104, q));
+}
+
+function formatClock(date, offsetQ) {
+  const shifted = new Date(date.getTime() + (offsetQ - 48) * 15 * 60000);
+  const hh = String(shifted.getUTCHours()).padStart(2, "0");
+  const mm = String(shifted.getUTCMinutes()).padStart(2, "0");
+  return hh + ":" + mm + " " + tzLabel(offsetQ);
+}
+
 const tzSelect = document.getElementById("tzSelect");
+const clockSub = document.getElementById("clockSub");
+let tzTouched = false;
+let clockRtcAvailable = true;
+let clockSynced = false;
+
 for (let q = 0; q <= 104; q++) {
   const opt = document.createElement("option");
   opt.value = q;
   opt.textContent = tzLabel(q);
   tzSelect.appendChild(opt);
 }
-tzSelect.onchange = () => {
-  fetch("/api/timezone", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: "offsetQ=" + encodeURIComponent(tzSelect.value)
-  })
-    .then(r => {
-      if (!r.ok) throw new Error("save failed");
-      status("Timezone set to " + tzLabel(+tzSelect.value), "ok");
-    })
-    .catch(e => status("Error: " + e, "bad"));
+
+function syncClock(includeBrowserTz, announce) {
+  const now = new Date();
+  const fields = { epoch: Math.round(now.getTime() / 1000) };
+  let targetQ = +tzSelect.value;
+  if (includeBrowserTz) {
+    targetQ = browserOffsetQ();
+    fields.offsetQ = targetQ;
+    fields.manual = 0;
+  }
+  return postForm("/api/time", fields).then(res => {
+    if (res.status !== 200 || !res.json || !res.json.ok) {
+      const msg = (res.json && res.json.error) || res.text || "clock sync failed";
+      clockSub.textContent = "Sync failed";
+      if (announce) status("Error: " + msg, "bad");
+      return;
+    }
+    const q = res.json.utcOffsetQ !== undefined ? res.json.utcOffsetQ : targetQ;
+    tzSelect.value = String(q);
+    clockRtcAvailable = res.json.rtc !== false;
+    if (clockRtcAvailable) {
+      clockSynced = true;
+      clockSub.textContent = "Synced · " + formatClock(now, q);
+      if (announce) status("Clock synced (" + formatClock(now, q) + ")", "ok");
+    } else {
+      clockSub.textContent = "RTC unavailable";
+      if (announce) status("Timezone saved; RTC unavailable", "ok");
+    }
+  });
+}
+
+document.getElementById("syncClock").onclick = () => {
+  tzTouched = true;
+  syncClock(true, true);
 };
 
-fetch("/api/status").then(r => r.json()).then(s => {
+tzSelect.onchange = () => {
+  tzTouched = true;
+  const q = +tzSelect.value;
+  postForm("/api/time", { offsetQ: q, manual: 1 }).then(res => {
+    if (res.status !== 200 || !res.json || !res.json.ok) {
+      const msg = (res.json && res.json.error) || res.text || "save failed";
+      status("Error: " + msg, "bad");
+      return;
+    }
+    if (clockSynced && clockRtcAvailable) {
+      clockSub.textContent = "Synced · " + formatClock(new Date(), q);
+    }
+    status("Timezone set to " + tzLabel(q), "ok");
+  });
+};
+
+fetch("/api/status", { cache: "no-store" }).then(r => r.json()).then(s => {
   const bits = ["yomu"];
   if (s.version) bits.push(s.version);
   if (s.ssid) bits.push(s.ssid);
   if (s.ip) bits.push(s.ip);
   document.getElementById("foot").textContent = bits.join("  ·  ");
-  if (s.utcOffsetQ !== undefined) tzSelect.value = String(s.utcOffsetQ);
-}).catch(() => {});
+  if (!tzTouched && s.utcOffsetQ !== undefined) tzSelect.value = String(s.utcOffsetQ);
+  if (s.rtc === false) {
+    clockRtcAvailable = false;
+    clockSub.textContent = "RTC unavailable";
+    if (!tzTouched && !s.tzManual && s.utcOffsetQ !== browserOffsetQ()) {
+      syncClock(true, false);
+    }
+    return;
+  }
+  syncClock(!tzTouched && !s.tzManual, false);
+}).catch(() => {
+  clockSub.textContent = "Sync failed";
+});
 
 load();
 </script>

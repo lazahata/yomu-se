@@ -1,5 +1,6 @@
 #include "network/FileTransferServer.h"
 
+#include <HalClock.h>
 #include <HalGPIO.h>
 #include <HalStorage.h>
 #include <HalTime.h>
@@ -7,8 +8,10 @@
 #include <Memory.h>
 #include <esp_heap_caps.h>
 #include <mdns.h>
+#include <time.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 #include "app/BookProgress.h"
@@ -21,6 +24,10 @@
 
 namespace {
 constexpr size_t kMaxListEntries = 256;
+// DS3231 stores two-digit years (2000-2099); accept 2020-01-01 .. 2099-12-31 UTC.
+constexpr uint64_t kMinEpochSec = 1577836800ULL;
+constexpr uint64_t kMaxEpochSec = 4102444799ULL;
+static_assert(sizeof(time_t) >= 8, "64-bit time_t required for kMaxEpochSec");
 }  // namespace
 
 FileTransferServer::FileTransferServer() = default;
@@ -45,7 +52,7 @@ bool FileTransferServer::begin() {
 
   server->on("/", HttpMethod::Get, [this]() { handleRoot(); });
   server->on("/api/status", HttpMethod::Get, [this]() { handleStatus(); });
-  server->on("/api/timezone", HttpMethod::Post, [this]() { handleTimezone(); });
+  server->on("/api/time", HttpMethod::Post, [this]() { handleTime(); });
   server->on("/api/files", HttpMethod::Get, [this]() { handleFileList(); });
   server->on("/download", HttpMethod::Get, [this]() { handleDownload(); });
   server->on("/mkdir", HttpMethod::Post, [this]() { handleMkdir(); });
@@ -119,32 +126,93 @@ void FileTransferServer::handleStatus() const {
   json += std::to_string(static_cast<unsigned long>(millis() / 1000));
   json += ",\"utcOffsetQ\":";
   json += std::to_string(static_cast<unsigned>(settings.clockUtcOffsetQ));
+  json += ",\"tzManual\":";
+  json += (settings.clockHasBeenSynced == Settings::kClockTzManual) ? "true" : "false";
+  json += ",\"rtc\":";
+  json += halClock.isAvailable() ? "true" : "false";
   json += "}";
   sendJson(200, json.c_str());
 }
 
-void FileTransferServer::handleTimezone() {
-  uint64_t parsed = 0;
-  if (!server->hasArg("offsetQ") || !xfer::parseU64Strict(server->arg("offsetQ"), &parsed) ||
-      parsed > Settings::kUtcOffsetMax) {
-    server->send(400, "text/plain", "offsetQ must be 0–104 (UTC−12 to UTC+14, 15 min steps)");
+void FileTransferServer::handleTime() {
+  const bool hasEpoch = server->hasArg("epoch");
+  const bool hasOffset = server->hasArg("offsetQ");
+  if (!hasEpoch && !hasOffset) {
+    sendJson(400, "{\"ok\":false,\"error\":\"Missing epoch or offsetQ\"}");
     return;
   }
-  const uint8_t prevQ = settings.clockUtcOffsetQ;
-  const uint8_t prevSynced = settings.clockHasBeenSynced;
-  settings.clockUtcOffsetQ = static_cast<uint8_t>(parsed);
-  // Manual choice wins over the one-shot HTTP timezone lookup.
-  if (!settings.clockHasBeenSynced) {
-    settings.clockHasBeenSynced = 1;
+
+  HalClock::DateTime dt{};
+  if (hasEpoch) {
+    uint64_t epoch = 0;
+    if (!xfer::parseU64Strict(server->arg("epoch"), &epoch) || epoch < kMinEpochSec || epoch > kMaxEpochSec) {
+      sendJson(400, "{\"ok\":false,\"error\":\"Invalid epoch\"}");
+      return;
+    }
+    const time_t t = static_cast<time_t>(epoch);
+    struct tm timeinfo {};
+    if (!gmtime_r(&t, &timeinfo)) {
+      sendJson(400, "{\"ok\":false,\"error\":\"Invalid epoch\"}");
+      return;
+    }
+    dt.year = static_cast<uint16_t>(timeinfo.tm_year + 1900);
+    dt.month = static_cast<uint8_t>(timeinfo.tm_mon + 1);
+    dt.day = static_cast<uint8_t>(timeinfo.tm_mday);
+    dt.hour = static_cast<uint8_t>(timeinfo.tm_hour);
+    dt.minute = static_cast<uint8_t>(timeinfo.tm_min);
+    dt.second = static_cast<uint8_t>(timeinfo.tm_sec);
+    dt.weekday = static_cast<uint8_t>(timeinfo.tm_wday);
   }
-  if (!settings.save()) {
-    settings.clockUtcOffsetQ = prevQ;
-    settings.clockHasBeenSynced = prevSynced;
-    server->send(500, "text/plain", "Could not save timezone");
-    return;
+
+  uint8_t newOffsetQ = settings.clockUtcOffsetQ;
+  uint8_t newTzMode = settings.clockHasBeenSynced;
+  if (hasOffset) {
+    uint64_t parsed = 0;
+    if (!xfer::parseU64Strict(server->arg("offsetQ"), &parsed) || parsed > Settings::kUtcOffsetMax) {
+      sendJson(400, "{\"ok\":false,\"error\":\"offsetQ must be 0-104\"}");
+      return;
+    }
+    newOffsetQ = static_cast<uint8_t>(parsed);
+    const bool manual = server->hasArg("manual") && server->arg("manual") == "1";
+    newTzMode = manual ? Settings::kClockTzManual : Settings::kClockTzAuto;
   }
-  LOG_INF("XFER", "Timezone set to q=%u", static_cast<unsigned>(parsed));
-  server->send(200, "text/plain", "OK");
+
+  bool rtcSet = false;
+  if (hasEpoch) {
+    if (halClock.isAvailable()) {
+      if (!halClock.setUtc(dt)) {
+        sendJson(500, "{\"ok\":false,\"error\":\"Could not set RTC\"}");
+        return;
+      }
+      rtcSet = true;
+      LOG_INF("XFER", "RTC set to %04u-%02u-%02u %02u:%02u:%02u UTC", dt.year, dt.month, dt.day, dt.hour, dt.minute,
+              dt.second);
+    } else if (!hasOffset) {
+      sendJson(503, "{\"ok\":false,\"error\":\"RTC not available\"}");
+      return;
+    }
+  }
+
+  if (hasOffset && (settings.clockUtcOffsetQ != newOffsetQ || settings.clockHasBeenSynced != newTzMode)) {
+    const uint8_t prevQ = settings.clockUtcOffsetQ;
+    const uint8_t prevMode = settings.clockHasBeenSynced;
+    settings.clockUtcOffsetQ = newOffsetQ;
+    settings.clockHasBeenSynced = newTzMode;
+    if (!settings.save()) {
+      settings.clockUtcOffsetQ = prevQ;
+      settings.clockHasBeenSynced = prevMode;
+      sendJson(500, "{\"ok\":false,\"error\":\"Could not save timezone\"}");
+      return;
+    }
+    LOG_INF("XFER", "Timezone set to q=%u (%s)", static_cast<unsigned>(newOffsetQ),
+            newTzMode == Settings::kClockTzManual ? "manual" : "auto");
+  }
+
+  char json[96];
+  snprintf(json, sizeof(json), "{\"ok\":true,\"rtc\":%s,\"utcOffsetQ\":%u}",
+           (hasEpoch ? rtcSet : halClock.isAvailable()) ? "true" : "false",
+           static_cast<unsigned>(settings.clockUtcOffsetQ));
+  sendJson(200, json);
 }
 
 void FileTransferServer::handleFileList() const {

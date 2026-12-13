@@ -7,7 +7,6 @@
 #include <cstdio>
 
 #include "app/WifiSession.h"
-#include "network/ClockSync.h"
 #include "network/TransferUtils.h"
 #include "network/WifiManager.h"
 #include "ui/UiText.h"
@@ -16,7 +15,6 @@
 void FileTransferScreen::onEnter() {
   Screen::onEnter();
   wifiManager.prepareForTransfer();
-  ClockSync::onWifiConnected();
   started = server.begin();
   if (!started) {
     LOG_ERR("XFER", "Failed to start file transfer server");

@@ -26,7 +26,7 @@ void Settings::load() {
     loaded.trueSleepMinutes = 0;
   }
   if (loaded.version < 5) {
-    loaded.clockHasBeenSynced = 0;
+    loaded.clockHasBeenSynced = kClockTzUnset;
   }
   if (loaded.version < 6) {
     loaded.clockUtcOffsetQ = kUtcOffsetBias;
@@ -53,6 +53,9 @@ void Settings::load() {
   }
   if (refreshEveryNPages == 0 || refreshEveryNPages > 50) {
     refreshEveryNPages = 5;
+  }
+  if (clockHasBeenSynced > kClockTzManual) {
+    clockHasBeenSynced = kClockTzUnset;
   }
   if (clockUtcOffsetQ > kUtcOffsetMax) {
     clockUtcOffsetQ = kUtcOffsetBias;
