@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/Screen.h"
+#include "ui/Screen.h"
 
 class LanguageScreen final : public Screen {
   int index = 0;

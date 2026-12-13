@@ -20,16 +20,13 @@ class HalClock {
 
   // Full UTC wall time from the DS3231. False if missing or oscillator stopped.
   bool nowUtc(DateTime& dt) const;
+  bool setUtc(const DateTime& dt);
 
   // Local hour (0-23) and minute. Offset is biased quarter-hours: 48 = UTC+0,
   // 0 = UTC-12, 104 = UTC+14.
   bool getLocalTime(uint8_t& hour, uint8_t& minute, uint8_t utcOffsetQuarterHoursBiased = 48) const;
 
-  // Sync the DS3231 from an NTP server (blocks up to ~5s). Requires Wi-Fi.
-  bool syncFromNTP();
-
  private:
-  bool setUtc(const DateTime& dt) const;
   bool getTime(uint8_t& hour, uint8_t& minute) const;
 
   bool _available = false;

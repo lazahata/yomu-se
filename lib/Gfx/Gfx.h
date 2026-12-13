@@ -15,7 +15,6 @@ class Gfx {
   int width() const { return logicalWidth; }
   int height() const { return logicalHeight; }
   uint16_t stride() const { return panelWidthBytes; }
-  int fbWidth() const { return panelWidth; }
   int fbHeight() const { return panelHeight; }
 
   void insertFont(int id, const EpdFont* font);
@@ -28,8 +27,6 @@ class Gfx {
   void fillRect(int x, int y, int w, int h, bool black);
   void drawText(int fontId, int x, int y, const char* text, bool black = true);
   void drawCenteredText(int fontId, int y, const char* text, bool black = true);
-  // One UI-font glyph at the same y as drawText. Returns advance, or 0 if missing.
-  int drawCodepoint(int fontId, int x, int y, uint32_t cp, bool black = true);
   int textWidth(int fontId, const char* text) const;
   int lineHeight(int fontId) const;
 
@@ -58,4 +55,6 @@ class Gfx {
   void toPanel(int x, int y, int& phyX, int& phyY) const;
   const EpdFont* faceFor(int fontId, uint32_t cp) const;
   void blitGlyph(const EpdFontData* data, const EpdGlyph* glyph, int gx0, int gy0, bool black);
+  template <typename Fn>
+  void forEachGlyph(int fontId, const EpdFont* primary, const char* text, Fn&& fn) const;
 };

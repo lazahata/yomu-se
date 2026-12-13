@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-#include "core/Screen.h"
+#include "ui/Screen.h"
 #include "network/WifiManager.h"
 
 class WifiListScreen final : public Screen {
@@ -26,6 +26,7 @@ class WifiListScreen final : public Screen {
   void showNetworkList();
   void onConnectFailed();
   void goToFileTransfer();
+  void onPasswordEntered(const std::string& password);
 
  public:
   WifiListScreen(Gfx& gfx, MappedInput& input) : Screen("WifiList", gfx, input) {}
@@ -34,9 +35,4 @@ class WifiListScreen final : public Screen {
   void loop() override;
   void render() override;
   bool blocksSleep() const override { return true; }
-
-  // Called directly by KeyboardScreen (this screen is inactive on the stack
-  // while the keyboard is up), mirroring ReaderScreen/ChapterSelectionScreen.
-  void onPasswordEntered(const std::string& password);
-  void onPasswordCancelled();
 };

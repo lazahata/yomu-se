@@ -103,7 +103,7 @@ bool HalStorage::remount(const uint32_t spiHz, const bool powerCycle) {
   return false;
 }
 
-size_t HalStorage::readFileToBuffer(const char* path, char* buffer, const size_t bufferSize, const size_t maxBytes) {
+size_t HalStorage::readFileToBuffer(const char* path, char* buffer, const size_t bufferSize) {
   if (!buffer || bufferSize == 0) {
     return 0;
   }
@@ -117,7 +117,7 @@ size_t HalStorage::readFileToBuffer(const char* path, char* buffer, const size_t
     return 0;
   }
 
-  const size_t maxToRead = (maxBytes == 0) ? (bufferSize - 1) : min(maxBytes, bufferSize - 1);
+  const size_t maxToRead = bufferSize - 1;
   size_t total = 0;
   while (f.available() && total < maxToRead) {
     const size_t want = min(maxToRead - total, static_cast<size_t>(64));
@@ -202,10 +202,6 @@ bool HalStorage::openFileForRead(const char* moduleName, const char* path, HalFi
   return true;
 }
 
-bool HalStorage::openFileForRead(const char* moduleName, const std::string& path, HalFile& file) {
-  return openFileForRead(moduleName, path.c_str(), file);
-}
-
 bool HalStorage::openFileForWrite(const char* moduleName, const char* path, HalFile& file) {
   file = open(path, O_RDWR | O_CREAT | O_TRUNC);
   if (!file) {
@@ -213,10 +209,6 @@ bool HalStorage::openFileForWrite(const char* moduleName, const char* path, HalF
     return false;
   }
   return true;
-}
-
-bool HalStorage::openFileForWrite(const char* moduleName, const std::string& path, HalFile& file) {
-  return openFileForWrite(moduleName, path.c_str(), file);
 }
 
 // -----------------------------------------------------------------------------

@@ -18,10 +18,4 @@ platformio.local.ini
 /dependencies.lock
 /sdkconfig.*
 .claude/*
-
-lib/EpdFont/fontsrc
-lib/EpdFont/scripts/downloaded_fonts/
-lib/EpdFont/scripts/instanced_fonts/
-lib/EpdFont/scripts/output/
-*.cpfont
 *.generated.h

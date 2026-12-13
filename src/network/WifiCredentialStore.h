@@ -36,9 +36,6 @@ class WifiCredentialStore {
   // Empty string if none.
   const char* lastConnected() const { return lastConnectedSsid; }
 
-  const Entry* entries() const { return slots; }
-  int capacity() const { return kMaxNetworks; }
-
  private:
   uint32_t magic = MAGIC;
   uint16_t version = VERSION;

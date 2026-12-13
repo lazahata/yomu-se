@@ -8,7 +8,7 @@
 // per byte, MSB leftmost, 0 = black, 1 = white). Width and height come from
 // the page table.
 
-namespace xtch {
+namespace xtc {
 
 constexpr uint32_t XTC_MAGIC = 0x00435458;  // "XTC\0" 1-bit container
 constexpr uint32_t XTG_MAGIC = 0x00475458;  // "XTG\0" 1-bit page
@@ -106,4 +106,4 @@ inline const char* errorName(Error err) {
   }
 }
 
-}  // namespace xtch
+}  // namespace xtc

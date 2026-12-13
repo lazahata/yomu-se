@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/Screen.h"
+#include "ui/Screen.h"
 
 class MessageScreen final : public Screen {
   char text[96]{};

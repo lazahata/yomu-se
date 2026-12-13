@@ -1,17 +1,18 @@
-#include "HomeScreen.h"
+#include "screens/HomeScreen.h"
 
 #include <Gfx.h>
 #include <HalStorage.h>
 #include <Logging.h>
-#include <Xtch.h>
+#include <Xtc.h>
 
-#include "core/Settings.h"
-#include "core/UiList.h"
-#include "core/UiText.h"
-#include "core/fontIds.h"
+#include "app/Settings.h"
+#include "ui/ScreenManager.h"
+#include "ui/UiText.h"
+#include "ui/UiWidgets.h"
+#include "ui/fontIds.h"
 
 void HomeScreen::refreshMenu() {
-  const bool hasContinue = isXtchPath(settings.lastBookPath) && Storage.exists(settings.lastBookPath);
+  const bool hasContinue = isXtcPath(settings.lastBookPath) && Storage.exists(settings.lastBookPath);
   itemCount = hasContinue ? 4 : 3;
   if (index >= itemCount) {
     index = 0;
@@ -39,23 +40,23 @@ void HomeScreen::loop() {
   } else if (input.wasReleased(MappedInput::Button::Confirm)) {
     const bool hasContinue = itemCount == 4;
     // Item order: [Continue?], Browse, File Transfer, Settings.
-    int i = index - (hasContinue ? 1 : 0);
+    const int i = index - (hasContinue ? 1 : 0);
     bool opened = false;
     if (hasContinue && index == 0) {
       LOG_DBG("HOME", "Continue");
-      opened = goToReader(settings.lastBookPath);
+      opened = screenManager.goToReader(settings.lastBookPath);
     } else if (i == 0) {
       LOG_DBG("HOME", "Browse");
-      opened = goToBrowser();
+      opened = screenManager.goToBrowser();
     } else if (i == 1) {
       LOG_DBG("HOME", "File Transfer");
-      opened = goToWifiFileTransfer();
+      opened = screenManager.goToWifiFileTransfer();
     } else {
       LOG_DBG("HOME", "Settings");
-      opened = goToSettings();
+      opened = screenManager.goToSettings();
     }
     if (!opened) {
-      setNotice(uiText::outOfMemory);
+      setNotice(uiText::tr().outOfMemory);
     } else {
       notice = nullptr;
     }
@@ -63,6 +64,7 @@ void HomeScreen::loop() {
 }
 
 void HomeScreen::render() {
+  const auto& t = uiText::tr();
   gfx.clear(false);
   ui::drawStatusBar(gfx, shownMinute);
 
@@ -70,17 +72,13 @@ void HomeScreen::render() {
   const char* labels[4];
   int n = 0;
   if (hasContinue) {
-    labels[n++] = uiText::continueReading;
+    labels[n++] = t.continueReading;
   }
-  labels[n++] = uiText::browse;
-  labels[n++] = uiText::fileTransfer;
-  labels[n++] = uiText::settings;
+  labels[n++] = t.browse;
+  labels[n++] = t.fileTransfer;
+  labels[n++] = t.settings;
 
-  const int rowH = gfx.lineHeight(FONT_UI) + 10;
-  const int startY = 120;
-  for (int i = 0; i < n; ++i) {
-    ui::drawMenuRow(gfx, startY + i * rowH, rowH, labels[i], i == index);
-  }
+  ui::drawMenu(gfx, 120, labels, n, index);
 
   if (hasContinue) {
     gfx.drawText(FONT_UI, 24, gfx.height() - (notice ? 76 : 44), settings.lastBookPath);

@@ -1,10 +1,6 @@
 #include "HalClock.h"
 
 #include <Logging.h>
-#include <WiFi.h>
-#include <Wire.h>
-#include <esp_sntp.h>
-#include <time.h>
 
 #include "X3I2c.h"
 #include "X3Pins.h"
@@ -71,27 +67,30 @@ bool HalClock::nowUtc(DateTime& out) const {
   return true;
 }
 
-bool HalClock::setUtc(const DateTime& dt) const {
+bool HalClock::setUtc(const DateTime& dt) {
   if (!_available) {
     return false;
   }
-  x3i2c::ensureBus();
-  Wire.beginTransmission(x3::kAddrDs3231);
-  Wire.write(kRegTime);
-  Wire.write(decToBcd(dt.second));
-  Wire.write(decToBcd(dt.minute));
-  Wire.write(decToBcd(dt.hour));
-  Wire.write(decToBcd(dt.weekday == 0 ? 7 : dt.weekday));
-  Wire.write(decToBcd(dt.day));
-  Wire.write(decToBcd(dt.month));
-  Wire.write(decToBcd(static_cast<uint8_t>(dt.year % 100)));
-  if (Wire.endTransmission() != 0) {
+  const uint8_t raw[7] = {
+      decToBcd(dt.second),
+      decToBcd(dt.minute),
+      decToBcd(dt.hour),
+      decToBcd(dt.weekday == 0 ? 7 : dt.weekday),
+      decToBcd(dt.day),
+      decToBcd(dt.month),
+      decToBcd(static_cast<uint8_t>(dt.year % 100)),
+  };
+  if (!x3i2c::writeRegs(x3::kAddrDs3231, kRegTime, raw, sizeof(raw))) {
     return false;
   }
   uint8_t status = 0;
   if (x3i2c::readRegs(x3::kAddrDs3231, kRegStatus, &status, 1)) {
     x3i2c::writeReg(x3::kAddrDs3231, kRegStatus, static_cast<uint8_t>(status & ~kStatusOsf));
   }
+  _lastPollMs = 0;
+  _cachedHour = dt.hour;
+  _cachedMinute = dt.minute;
+  _hasCachedTime = true;
   return true;
 }
 
@@ -140,58 +139,4 @@ bool HalClock::getLocalTime(uint8_t& hour, uint8_t& minute, uint8_t utcOffsetQua
   hour = static_cast<uint8_t>(totalMinutes / 60);
   minute = static_cast<uint8_t>(totalMinutes % 60);
   return true;
-}
-
-bool HalClock::syncFromNTP() {
-  if (!_available) {
-    return false;
-  }
-  if (WiFi.status() != WL_CONNECTED) {
-    LOG_ERR("CLK", "WiFi not connected, cannot sync NTP");
-    return false;
-  }
-
-  LOG_INF("CLK", "Starting NTP sync...");
-  esp_sntp_stop();
-  sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
-  configTzTime("UTC0", "pool.ntp.org", "time.nist.gov");
-
-  for (int i = 0; i < 50; ++i) {
-    if (WiFi.status() != WL_CONNECTED) {
-      LOG_ERR("CLK", "WiFi dropped during NTP sync");
-      esp_sntp_stop();
-      return false;
-    }
-    if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
-      const time_t now = time(nullptr);
-      struct tm timeinfo {};
-      gmtime_r(&now, &timeinfo);
-
-      DateTime dt;
-      dt.year = static_cast<uint16_t>(timeinfo.tm_year + 1900);
-      dt.month = static_cast<uint8_t>(timeinfo.tm_mon + 1);
-      dt.day = static_cast<uint8_t>(timeinfo.tm_mday);
-      dt.hour = static_cast<uint8_t>(timeinfo.tm_hour);
-      dt.minute = static_cast<uint8_t>(timeinfo.tm_min);
-      dt.second = static_cast<uint8_t>(timeinfo.tm_sec);
-      dt.weekday = static_cast<uint8_t>(timeinfo.tm_wday);
-
-      const bool ok = setUtc(dt);
-      esp_sntp_stop();
-      if (ok) {
-        _lastPollMs = 0;
-        _cachedHour = dt.hour;
-        _cachedMinute = dt.minute;
-        _hasCachedTime = true;
-        LOG_INF("CLK", "RTC set to %04u-%02u-%02u %02u:%02u:%02u UTC", dt.year, dt.month, dt.day, dt.hour, dt.minute,
-                dt.second);
-      }
-      return ok;
-    }
-    delay(100);
-  }
-
-  LOG_ERR("CLK", "NTP sync timed out");
-  esp_sntp_stop();
-  return false;
 }

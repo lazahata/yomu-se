@@ -202,7 +202,7 @@ void HalDisplay::setInverted(const bool inverted) {
   _inversionDirty = true;
 }
 
-void HalDisplay::displayBuffer(RefreshMode mode, const bool turnOffScreen) {
+void HalDisplay::displayBuffer(RefreshMode mode) {
   if (!_frameBuffer) {
     return;
   }
@@ -215,9 +215,9 @@ void HalDisplay::displayBuffer(RefreshMode mode, const bool turnOffScreen) {
     invertBytes(_frameBuffer, x3::kFrameBufferSize);
   }
   if (_isUc8279) {
-    displayUc8279(mode, turnOffScreen);
+    displayUc8279(mode);
   } else {
-    displayUc8253(mode, turnOffScreen);
+    displayUc8253(mode);
   }
   if (_inverted) {
     invertBytes(_frameBuffer, x3::kFrameBufferSize);
@@ -343,7 +343,7 @@ void HalDisplay::fillPlane(const uint8_t ramCmd, const uint8_t fillByte) {
   SPI.endTransaction();
 }
 
-void HalDisplay::triggerRefresh(const bool turnOff) {
+void HalDisplay::triggerRefresh() {
   // PON only when rails are down; redundant PON gives no BUSY LOW edge.
   if (!_isScreenOn) {
     cmd(CMD_POWER_ON);
@@ -352,11 +352,6 @@ void HalDisplay::triggerRefresh(const bool turnOff) {
   }
   cmd(CMD_DISPLAY_REFRESH);
   waitBusy();
-  if (turnOff) {
-    cmd(CMD_POWER_OFF);
-    waitBusy();
-    _isScreenOn = false;
-  }
 }
 
 // -----------------------------------------------------------------------------
@@ -401,8 +396,8 @@ void HalDisplay::initUc8253() {
   _initialFullsRemaining = 1;
 }
 
-void HalDisplay::displayUc8253(RefreshMode mode, const bool turnOff) {
-  if (!_isScreenOn && !turnOff) {
+void HalDisplay::displayUc8253(RefreshMode mode) {
+  if (!_isScreenOn) {
     mode = HALF_REFRESH;
   }
 
@@ -424,7 +419,7 @@ void HalDisplay::displayUc8253(RefreshMode mode, const bool turnOff) {
     sendPlaneFlipped(CMD_DTM2, _frameBuffer);
   }
 
-  triggerRefresh(turnOff);
+  triggerRefresh();
   if (!fastMode) {
     delay(200);
   }
@@ -436,7 +431,7 @@ void HalDisplay::displayUc8253(RefreshMode mode, const bool turnOff) {
     cmdData(CMD_PARTIAL_WINDOW, kFullWindow, sizeof(kFullWindow));
     sendPlaneFlipped(CMD_DTM2, _frameBuffer);
     cmd(CMD_PARTIAL_OUT);
-    triggerRefresh(false);
+    triggerRefresh();
   }
 
   sendPlaneFlipped(CMD_DTM1, _frameBuffer);
@@ -447,7 +442,7 @@ void HalDisplay::displayUc8253(RefreshMode mode, const bool turnOff) {
   if (doFullSync) {
     loadUc8253BankCdi(0x29, 0x07, x3lut::kUc8253Fast);
     sendPlaneFlipped(CMD_DTM2, _frameBuffer);
-    triggerRefresh(turnOff);
+    triggerRefresh();
     sendPlaneFlipped(CMD_DTM1, _frameBuffer);
     cmd(CMD_DATA_STOP);
   }
@@ -474,15 +469,13 @@ void HalDisplay::initUc8279() {
   while (i < sizeof(x3lut::kUc8279Init)) {
     const uint8_t c = x3lut::kUc8279Init[i++];
     const uint8_t n = x3lut::kUc8279Init[i++];
-    cmd(c);
-    for (uint8_t k = 0; k < n; ++k) {
-      data(x3lut::kUc8279Init[i++]);
-    }
+    cmdData(c, n > 0 ? &x3lut::kUc8279Init[i] : nullptr, n);
+    i += n;
   }
   _initialFullsRemaining = 2;
 }
 
-void HalDisplay::displayUc8279(const RefreshMode mode, const bool turnOff) {
+void HalDisplay::displayUc8279(const RefreshMode mode) {
   const bool unknownOld = !_baselineValid;
   const bool useGc = (mode != FAST_REFRESH) || unknownOld || _forceFullSyncNext || _initialFullsRemaining > 0;
 
@@ -503,13 +496,7 @@ void HalDisplay::displayUc8279(const RefreshMode mode, const bool turnOff) {
   data(_firstRefresh ? x3lut::kUc8279CdiFirst : x3lut::kUc8279CdiLater);
   loadUc8279Bank(useGc ? x3lut::kUc8279BwGc : x3lut::kUc8279BwDu);
 
-  if (!_isScreenOn) {
-    cmd(CMD_POWER_ON);
-    waitBusy();
-    _isScreenOn = true;
-  }
-  cmd(CMD_DISPLAY_REFRESH);
-  waitBusy();
+  triggerRefresh();
 
   cmd(CMD_VCOM_DATA_INTERVAL);
   data(x3lut::kUc8279CdiLater);
@@ -524,11 +511,5 @@ void HalDisplay::displayUc8279(const RefreshMode mode, const bool turnOff) {
   _forceFullSyncNext = false;
   if (useGc && _initialFullsRemaining > 0) {
     _initialFullsRemaining--;
-  }
-
-  if (turnOff) {
-    cmd(CMD_POWER_OFF);
-    waitBusy();
-    _isScreenOn = false;
   }
 }

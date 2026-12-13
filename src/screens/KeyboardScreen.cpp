@@ -2,13 +2,11 @@
 
 #include <Gfx.h>
 
-#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
-#include "core/UiText.h"
-#include "core/fontIds.h"
-#include "screens/WifiListScreen.h"
+#include "ui/UiText.h"
+#include "ui/fontIds.h"
 
 namespace {
 constexpr const char* kDigits = "1234567890";
@@ -22,15 +20,15 @@ constexpr int kGridRows = 5;  // 4 character rows + 1 special-key row
 constexpr int kSpecialCols = 5;
 }  // namespace
 
-KeyboardScreen::KeyboardScreen(Gfx& gfx, MappedInput& input, WifiListScreen& parent, const char* title,
-                               const size_t maxLength, const bool passwordMode)
+KeyboardScreen::KeyboardScreen(Gfx& gfx, MappedInput& input, const char* title, const size_t maxLength,
+                               OnSubmit onSubmit, OnCancel onCancel)
     : Screen("Keyboard", gfx, input),
-      parent(parent),
       title(title ? title : ""),
       maxLength(maxLength),
-      passwordMode(passwordMode) {}
+      onSubmit(std::move(onSubmit)),
+      onCancel(std::move(onCancel)) {}
 
-int KeyboardScreen::rowLength(int row) const {
+int KeyboardScreen::rowLength(const int row) const {
   switch (row) {
     case 0:
       return static_cast<int>(strlen(kDigits));
@@ -47,7 +45,7 @@ int KeyboardScreen::rowLength(int row) const {
   }
 }
 
-char KeyboardScreen::charAt(int row, int col) const {
+char KeyboardScreen::charAt(const int row, const int col) const {
   const char* set = nullptr;
   switch (row) {
     case 0:
@@ -76,8 +74,8 @@ char KeyboardScreen::charAt(int row, int col) const {
 }
 
 void KeyboardScreen::activateKey() {
-  if (selRow == 4) {
-    switch (selCol) {
+  if (cursor.row == 4) {
+    switch (cursor.col) {
       case 0:
         shifted = !shifted;
         break;
@@ -95,7 +93,9 @@ void KeyboardScreen::activateKey() {
         }
         break;
       case 4:
-        parent.onPasswordEntered(text);
+        if (onSubmit) {
+          onSubmit(text);
+        }
         finish();
         return;
       default:
@@ -105,7 +105,7 @@ void KeyboardScreen::activateKey() {
     return;
   }
 
-  const char c = charAt(selRow, selCol);
+  const char c = charAt(cursor.row, cursor.col);
   if (c != '\0' && text.size() < maxLength) {
     text.push_back(c);
     requestUpdate();
@@ -114,47 +114,27 @@ void KeyboardScreen::activateKey() {
 
 void KeyboardScreen::loop() {
   if (input.wasReleased(MappedInput::Button::Back)) {
-    parent.onPasswordCancelled();
+    if (onCancel) {
+      onCancel();
+    }
     finish();
     return;
   }
-
-  bool moved = false;
-  const int vDelta = input.consumeVerticalDelta();
-  const int hDelta = input.consumeHorizontalDelta();
-  if (vDelta != 0) {
-    selRow = ((selRow + vDelta) % kGridRows + kGridRows) % kGridRows;
-    selCol = std::min(selCol, rowLength(selRow) - 1);
-    moved = true;
-  }
-  if (hDelta != 0) {
-    const int len = rowLength(selRow);
-    selCol = ((selCol + hDelta) % len + len) % len;
-    moved = true;
-  }
-  if (moved) {
+  if (cursor.handleInput(input, kGridRows, [this](const int r) { return rowLength(r); })) {
     requestUpdate();
     return;
   }
   if (input.wasReleased(MappedInput::Button::Confirm)) {
     activateKey();
-    return;
   }
 }
 
 void KeyboardScreen::render() {
+  const auto& t = uiText::tr();
   gfx.clear(false);
-  gfx.drawCenteredText(FONT_UI_BOLD, 8, title.c_str());
+  gfx.drawCenteredText(FONT_UI_BOLD, ui::kHeaderY, title.c_str());
 
-  char field[80];
-  if (passwordMode) {
-    const size_t n = std::min(text.size(), sizeof(field) - 1);
-    memset(field, '*', n);
-    field[n] = '\0';
-  } else {
-    snprintf(field, sizeof(field), "%s", text.c_str());
-  }
-  const char* displayField = field[0] != '\0' ? field : "_";
+  const char* displayField = !text.empty() ? text.c_str() : "_";
   const int maxFieldW = gfx.width() - 64;
   while (*displayField != '\0' && displayField[1] != '\0' && gfx.textWidth(FONT_UI, displayField) > maxFieldW) {
     ++displayField;
@@ -163,42 +143,28 @@ void KeyboardScreen::render() {
 
   const int gridTop = 40 + gfx.lineHeight(FONT_UI) + 28;
   const int rowH = (gfx.height() - gridTop - 16) / kGridRows;
-  for (int row = 0; row < kGridRows; ++row) {
-    const int cols = rowLength(row);
-    const int cellW = gfx.width() / cols;
-    const int y = gridTop + row * rowH;
-    for (int col = 0; col < cols; ++col) {
-      const bool selected = (row == selRow && col == selCol);
-      char label[16];
-      if (row == 4) {
-        switch (col) {
-          case 0:
-            snprintf(label, sizeof(label), "%s", uiText::keyShift);
-            break;
-          case 1:
-            snprintf(label, sizeof(label), "%s", symbolsMode ? "ABC" : "123");
-            break;
-          case 2:
-            snprintf(label, sizeof(label), "%s", uiText::keySpace);
-            break;
-          case 3:
-            snprintf(label, sizeof(label), "%s", uiText::keyDel);
-            break;
-          default:
-            snprintf(label, sizeof(label), "%s", uiText::keyDone);
-            break;
+  char cellBuf[16];
+  cursor.draw(
+      gfx, gridTop, rowH, kGridRows, [this](const int r) { return rowLength(r); },
+      [&](const int r, const int c) -> const char* {
+        if (r == 4) {
+          switch (c) {
+            case 0:
+              return t.keyShift;
+            case 1:
+              return symbolsMode ? "ABC" : "123";
+            case 2:
+              return t.keySpace;
+            case 3:
+              return t.keyDel;
+            default:
+              return t.keyDone;
+          }
         }
-      } else {
-        snprintf(label, sizeof(label), "%c", charAt(row, col));
-      }
-      const int x = col * cellW;
-      if (selected) {
-        gfx.fillRect(x + 2, y, cellW - 4, rowH - 4, true);
-      }
-      const int textX = x + (cellW - gfx.textWidth(FONT_UI, label)) / 2;
-      gfx.drawText(FONT_UI, textX, y + (rowH - gfx.lineHeight(FONT_UI)) / 2, label, !selected);
-    }
-  }
+        cellBuf[0] = charAt(r, c);
+        cellBuf[1] = '\0';
+        return cellBuf;
+      });
 
   presentUi();
 }

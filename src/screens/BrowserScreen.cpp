@@ -1,17 +1,16 @@
-#include "BrowserScreen.h"
+#include "screens/BrowserScreen.h"
 
 #include <Gfx.h>
 #include <HalStorage.h>
 #include <Logging.h>
-#include <Memory.h>
 
 #include <algorithm>
 #include <cstring>
 
-#include "core/Settings.h"
-#include "core/UiList.h"
-#include "core/UiText.h"
-#include "core/fontIds.h"
+#include "ui/ScreenManager.h"
+#include "ui/UiText.h"
+#include "ui/UiWidgets.h"
+#include "ui/fontIds.h"
 #include "screens/UpdateScreen.h"
 
 namespace {
@@ -50,7 +49,8 @@ std::string joinPath(const char* dir, const char* name) {
 
 BrowserScreen::BrowserScreen(Gfx& gfx, MappedInput& input, const char* initialPath, const Mode mode)
     : Screen(mode == Mode::Firmware ? "Firmware" : "Browser", gfx, input),
-      path(initialPath && initialPath[0] ? initialPath : "/"), mode(mode) {}
+      path(initialPath && initialPath[0] ? initialPath : "/"),
+      mode(mode) {}
 
 void BrowserScreen::load() {
   entries.clear();
@@ -141,28 +141,14 @@ void BrowserScreen::activate() {
   }
   const std::string next = joinPath(path.c_str(), name.c_str());
   LOG_INF("DIR", "Open %s", next.c_str());
-  if (mode == Mode::Firmware) {
-    entries.clear();
-    entries.shrink_to_fit();
-    auto screen = makeUniqueNoThrow<UpdateScreen>(gfx, input, next.c_str());
-    if (!screen) {
-      LOG_ERR("DIR", "OOM: update");
-      setNotice(uiText::outOfMemory);
-      load();
-      requestUpdate();
-      return;
-    }
-    notice = nullptr;
-    push(std::move(screen));
-    return;
-  }
-  // Drop the listing so the reader can claim the heap. Restore it if the
-  // push fails, or the browser comes back empty.
+
+  // Release listing heap before allocating the target screen; reload on OOM.
   entries.clear();
   entries.shrink_to_fit();
-  if (!goToReader(next.c_str())) {
-    LOG_ERR("DIR", "OOM: reader");
-    setNotice(uiText::outOfMemory);
+  const bool ok =
+      (mode == Mode::Firmware) ? pushNew<UpdateScreen>("update", next.c_str()) : screenManager.goToReader(next.c_str());
+  if (!ok) {
+    setNotice(uiText::tr().outOfMemory);
     load();
     requestUpdate();
     return;
@@ -187,31 +173,27 @@ void BrowserScreen::loop() {
 }
 
 void BrowserScreen::render() {
+  const auto& t = uiText::tr();
   gfx.clear(false);
   ui::drawStatusBar(gfx, shownMinute);
 
-  const int pathY = 8 + gfx.lineHeight(FONT_UI_BOLD) + 6;
+  const int pathY = ui::kHeaderY + gfx.lineHeight(FONT_UI_BOLD) + 6;
   gfx.drawText(FONT_UI_BOLD, 12, pathY, path.c_str());
 
-  const int rowH = gfx.lineHeight(FONT_UI) + 8;
   const int top = pathY + gfx.lineHeight(FONT_UI_BOLD) + 8;
   const int bottomPad = (mode == Mode::Firmware ? 56 : 24) + (notice ? 28 : 0);
-  const int rows = (gfx.height() - top - bottomPad) / rowH;
-  ui::followWindow(window, index, rows);
   if (unreadable) {
-    gfx.drawCenteredText(FONT_UI, gfx.height() / 2, uiText::couldNotOpenFile);
+    gfx.drawCenteredText(FONT_UI, gfx.height() / 2, t.couldNotOpenFile);
   } else if (entries.empty()) {
-    gfx.drawCenteredText(FONT_UI, gfx.height() / 2, mode == Mode::Firmware ? uiText::noBinFiles : uiText::noBooks);
+    gfx.drawCenteredText(FONT_UI, gfx.height() / 2, mode == Mode::Firmware ? t.noBinFiles : t.noBooks);
   } else {
-    const int last = std::min(window + rows, static_cast<int>(entries.size()));
-    for (int i = window; i < last; ++i) {
-      ui::drawRow(gfx, top + (i - window) * rowH, rowH, entries[static_cast<size_t>(i)].c_str(), i == index);
-    }
+    ui::drawWindowedList(gfx, top, bottomPad, static_cast<int>(entries.size()), index, window,
+                         [&](const int i) { return entries[static_cast<size_t>(i)].c_str(); });
   }
   if (notice) {
     drawNotice(mode == Mode::Firmware ? gfx.height() - 68 : -1);
   } else if (mode == Mode::Firmware) {
-    gfx.drawCenteredText(FONT_UI, gfx.height() - 36, uiText::backToCancel);
+    gfx.drawCenteredText(FONT_UI, gfx.height() - 36, t.backToCancel);
   }
   presentUi();
 }

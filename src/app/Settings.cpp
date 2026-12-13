@@ -1,4 +1,4 @@
-#include "core/Settings.h"
+#include "app/Settings.h"
 
 #include <HalStorage.h>
 #include <Logging.h>
@@ -29,7 +29,7 @@ void Settings::load() {
     loaded.clockHasBeenSynced = 0;
   }
   if (loaded.version < 6) {
-    loaded.clockUtcOffsetQ = 48;
+    loaded.clockUtcOffsetQ = kUtcOffsetBias;
   }
   if (loaded.version < 7) {
     loaded.ntpSyncYear = 0;
@@ -45,19 +45,17 @@ void Settings::load() {
   *this = loaded;
   lastBookPath[sizeof(lastBookPath) - 1] = '\0';
   fontFile[sizeof(fontFile) - 1] = '\0';
-  if (gyroAutoOffSeconds != 0 && gyroAutoOffSeconds != 30 && gyroAutoOffSeconds != 45 &&
-      gyroAutoOffSeconds != 60) {
+  if (!isValidOption(gyroAutoOffSeconds, kGyroAutoOffOptions)) {
     gyroAutoOffSeconds = 60;
   }
-  if (trueSleepMinutes != kSleepNone && trueSleepMinutes != kSleep5Min && trueSleepMinutes != kSleep10Min &&
-      trueSleepMinutes != kSleep15Min) {
+  if (!isValidOption(trueSleepMinutes, kTrueSleepOptions)) {
     trueSleepMinutes = kSleep15Min;
   }
   if (refreshEveryNPages == 0 || refreshEveryNPages > 50) {
     refreshEveryNPages = 5;
   }
-  if (clockUtcOffsetQ > 104) {
-    clockUtcOffsetQ = 48;
+  if (clockUtcOffsetQ > kUtcOffsetMax) {
+    clockUtcOffsetQ = kUtcOffsetBias;
   }
   if (language != kLanguageUnset && language > kLanguageChinese) {
     language = kLanguageUnset;

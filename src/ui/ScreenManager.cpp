@@ -1,4 +1,4 @@
-#include "core/ScreenManager.h"
+#include "ui/ScreenManager.h"
 
 #include <HalPowerManager.h>
 #include <Logging.h>

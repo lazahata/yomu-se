@@ -1,4 +1,4 @@
-#include "core/SdLog.h"
+#include "app/SdLog.h"
 
 #include <HalPowerManager.h>
 #include <HalStorage.h>
@@ -6,7 +6,7 @@
 
 #include <cstring>
 
-#include "core/Settings.h"
+#include "app/Settings.h"
 
 namespace {
 // Display and SD share SPI. ERR and XFER flush in the sink; other INF waits

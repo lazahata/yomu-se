@@ -1,14 +1,14 @@
 #pragma once
 
-#include "core/Screen.h"
-#include "core/SdUpdate.h"
+#include "ui/Screen.h"
+#include "update/SdUpdate.h"
 
 class UpdateScreen final : public Screen {
   char firmwarePath[512]{};
   sdUpdate::Check check{};
   enum class State { Confirm, Updating, Failed } state = State::Confirm;
   bool started = false;
-  const char* error = nullptr;
+  sdUpdate::Error error = sdUpdate::Error::None;
 
  public:
   UpdateScreen(Gfx& gfx, MappedInput& input, const char* path);

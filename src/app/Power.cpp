@@ -1,4 +1,4 @@
-#include "core/Power.h"
+#include "app/Power.h"
 
 #include <Arduino.h>
 #include <Gfx.h>
@@ -10,9 +10,9 @@
 #include <Logging.h>
 #include <WiFi.h>
 
-#include "core/ScreenManager.h"
-#include "core/SdLog.h"
-#include "core/Settings.h"
+#include "app/SdLog.h"
+#include "app/Settings.h"
+#include "ui/ScreenManager.h"
 
 extern Gfx gfx;
 
@@ -65,7 +65,7 @@ void paintReaderCornerDots(const bool gyroOff, const bool powerOff) {
   gfx.present(HalDisplay::FAST_REFRESH);
 }
 
-void enterDeepSleep(HalGPIO& gpio) {
+void enterDeepSleep() {
   // Sleep prep (panel refresh, GPIO13 latch) must not run at the 10 MHz idle clock.
   HalPowerManager::Lock powerLock;
   if (WiFi.getMode() != WIFI_MODE_NULL) {
@@ -81,7 +81,7 @@ void enterDeepSleep(HalGPIO& gpio) {
   halTiltSensor.deepSleep();
   display.deepSleep();
   Storage.shutdown();
-  powerManager.startDeepSleep(gpio);
+  powerManager.startDeepSleep();
 }
 
 void setTiltLock(const bool on) {
@@ -148,7 +148,7 @@ bool power::maybeSleep(HalGPIO& gpio, const Settings& settings) {
   if (powerHoldAllowed() && (pendingPowerOff || isLongPowerHold(gpio) || isLongPowerRelease(gpio))) {
     pendingPowerOff = false;
     LOG_INF("SLP", "Power hold, sleeping");
-    enterDeepSleep(gpio);
+    enterDeepSleep();
     return true;
   }
 
@@ -160,7 +160,7 @@ bool power::maybeSleep(HalGPIO& gpio, const Settings& settings) {
   const unsigned long trueMs = settings.trueSleepTimeoutMs();
   if (trueMs > 0 && idleMs >= trueMs) {
     LOG_INF("SLP", "Idle timeout, deep sleep");
-    enterDeepSleep(gpio);
+    enterDeepSleep();
     return true;
   }
   const unsigned long gyroMs = settings.gyroAutoOffTimeoutMs();

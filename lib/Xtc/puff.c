@@ -4,7 +4,7 @@
  * For conditions of distribution and use, see copyright notice in puff.h
  * version 2.3, 21 Jan 2013
  *
- * Vendored into yomu for XTCH per-page decompression (see lib/Xtch/Xtch.cpp).
+ * Vendored into yomu for XTC per-page decompression (see lib/Xtc/Xtc.cpp).
  * Upstream: https://github.com/madler/zlib/tree/master/contrib/puff
  * Altered: streaming input via puff_stream() so compressed pages can inflate
  * from a small SD window instead of a second ~20-30 KB heap block.
@@ -114,73 +114,24 @@ struct state {
     int bitbuf;                 /* bit buffer */
     int bitcnt;                 /* number of bits in bit buffer */
 
-    /* streaming input (NULL refill keeps puff() on a single in-memory block) */
+    /* streaming input */
     unsigned char *inbuf;
     unsigned long incap;
     puff_refill_fn refill;
     void *refill_user;
 
-    /* streaming output: 32 KB ring + flush of bytes older than the window */
-    puff_flush_fn flush;
-    void *flush_user;
-    unsigned long flushed;
-
     /* input limit error return state for bits() and decode() */
     jmp_buf env;
 };
 
-local int out_flush_old(struct state *s)
-{
-    unsigned long keep, can;
-
-    if (s->flush == NULL)
-        return 0;
-    keep = s->outlen;
-    /* Flush the slot we are about to overwrite (byte at outcnt - keep). */
-    can = s->outcnt >= keep ? s->outcnt - keep + 1 : 0;
-    while (s->flushed < can) {
-        unsigned long idx = s->flushed % s->outlen;
-        unsigned long n = s->outlen - idx;
-        if (n > can - s->flushed)
-            n = can - s->flushed;
-        if (s->flush(s->out + idx, n, s->flush_user) != 0)
-            return 1;
-        s->flushed += n;
-    }
-    return 0;
-}
-
 local int out_put(struct state *s, unsigned char b)
 {
-    if (s->flush != NULL) {
-        if (out_flush_old(s))
-            return 1;
-        s->out[s->outcnt % s->outlen] = b;
-        s->outcnt++;
-        return 0;
-    }
     if (s->out != NIL) {
         if (s->outcnt == s->outlen)
             return 1;
         s->out[s->outcnt] = b;
     }
     s->outcnt++;
-    return 0;
-}
-
-local int out_finish(struct state *s)
-{
-    if (s->flush == NULL)
-        return 0;
-    while (s->flushed < s->outcnt) {
-        unsigned long idx = s->flushed % s->outlen;
-        unsigned long n = s->outlen - idx;
-        if (n > s->outcnt - s->flushed)
-            n = s->outcnt - s->flushed;
-        if (s->flush(s->out + idx, n, s->flush_user) != 0)
-            return 1;
-        s->flushed += n;
-    }
     return 0;
 }
 
@@ -277,26 +228,19 @@ local int stored(struct state *s)
 
     /* copy len bytes from in to out, refilling the window as needed so a
        stored block larger than inbuf still copies */
-    if (s->flush == NULL && s->out != NIL && s->outcnt + len > s->outlen)
+    if (s->out != NIL && s->outcnt + len > s->outlen)
         return 1;                               /* not enough output space */
     while (len) {
         unsigned long n;
-        unsigned long k;
 
         if (s->incnt == s->inlen && !refill_in(s))
             return 2;                           /* not enough input */
         n = s->inlen - s->incnt;
         if (n > len)
             n = len;
-        if (s->flush != NULL) {
-            for (k = 0; k < n; k++)
-                if (out_put(s, s->in[s->incnt + k]))
-                    return 1;
-        }
-        else if (s->out != NIL)
+        if (s->out != NIL)
             memcpy(s->out + s->outcnt, s->in + s->incnt, n);
-        if (s->flush == NULL)
-            s->outcnt += n;
+        s->outcnt += n;
         s->incnt += n;
         len -= n;
     }
@@ -591,14 +535,7 @@ local int codes(struct state *s,
 #endif
 
             /* copy length bytes from distance bytes back */
-            if (s->flush != NULL) {
-                while (len--) {
-                    unsigned char b = s->out[(s->outcnt - dist) % s->outlen];
-                    if (out_put(s, b))
-                        return 1;
-                }
-            }
-            else if (s->out != NIL) {
+            if (s->out != NIL) {
                 if (s->outcnt + len > s->outlen)
                     return 1;
                 while (len--) {
@@ -901,62 +838,6 @@ local int dynamic(struct state *s)
  *   block (if it was a fixed or dynamic block) are undefined and have no
  *   expected values to check.
  */
-int puff(unsigned char *dest,           /* pointer to destination pointer */
-         unsigned long *destlen,        /* amount of output space */
-         const unsigned char *source,   /* pointer to source data pointer */
-         unsigned long *sourcelen)      /* amount of input available */
-{
-    struct state s;             /* input/output state */
-    int last, type;             /* block information */
-    int err;                    /* return value */
-
-    /* initialize output state */
-    s.out = dest;
-    s.outlen = *destlen;                /* ignored if dest is NIL */
-    s.outcnt = 0;
-
-    /* initialize input state */
-    s.in = source;
-    s.inlen = *sourcelen;
-    s.incnt = 0;
-    s.bitbuf = 0;
-    s.bitcnt = 0;
-    s.inbuf = 0;
-    s.incap = 0;
-    s.refill = 0;
-    s.refill_user = 0;
-    s.flush = 0;
-    s.flush_user = 0;
-    s.flushed = 0;
-
-    /* return if bits() or decode() tries to read past available input */
-    if (setjmp(s.env) != 0)             /* if came back here via longjmp() */
-        err = 2;                        /* then skip do-loop, return error */
-    else {
-        /* process blocks until last block or error */
-        do {
-            last = bits(&s, 1);         /* one if last block */
-            type = bits(&s, 2);         /* block type 0..3 */
-            err = type == 0 ?
-                    stored(&s) :
-                    (type == 1 ?
-                        fixed(&s) :
-                        (type == 2 ?
-                            dynamic(&s) :
-                            -1));       /* type == 3, invalid */
-            if (err != 0)
-                break;                  /* return with error */
-        } while (!last);
-    }
-
-    /* update the lengths and return */
-    if (err <= 0) {
-        *destlen = s.outcnt;
-        *sourcelen = s.incnt;
-    }
-    return err;
-}
-
 int puff_stream(unsigned char *dest,
                 unsigned long *destlen,
                 puff_refill_fn refill,
@@ -983,9 +864,6 @@ int puff_stream(unsigned char *dest,
     s.incap = inbufcap;
     s.refill = refill;
     s.refill_user = user;
-    s.flush = 0;
-    s.flush_user = 0;
-    s.flushed = 0;
 
     if (setjmp(s.env) != 0)
         err = 2;
@@ -1007,60 +885,5 @@ int puff_stream(unsigned char *dest,
 
     if (err <= 0)
         *destlen = s.outcnt;
-    return err;
-}
-
-int puff_stream_out(puff_refill_fn refill, void *in_user,
-                    unsigned char *inbuf, unsigned long inbufcap,
-                    unsigned char *window, unsigned long windowcap,
-                    puff_flush_fn flush, void *out_user,
-                    unsigned long *outcnt)
-{
-    struct state s;
-    int last, type;
-    int err;
-
-    if (refill == 0 || inbuf == 0 || inbufcap == 0 || window == 0 ||
-        windowcap == 0 || flush == 0 || outcnt == 0)
-        return 2;
-
-    s.out = window;
-    s.outlen = windowcap;
-    s.outcnt = 0;
-    s.in = inbuf;
-    s.inlen = 0;
-    s.incnt = 0;
-    s.bitbuf = 0;
-    s.bitcnt = 0;
-    s.inbuf = inbuf;
-    s.incap = inbufcap;
-    s.refill = refill;
-    s.refill_user = in_user;
-    s.flush = flush;
-    s.flush_user = out_user;
-    s.flushed = 0;
-
-    if (setjmp(s.env) != 0)
-        err = 2;
-    else {
-        do {
-            last = bits(&s, 1);
-            type = bits(&s, 2);
-            err = type == 0 ?
-                    stored(&s) :
-                    (type == 1 ?
-                        fixed(&s) :
-                        (type == 2 ?
-                            dynamic(&s) :
-                            -1));
-            if (err != 0)
-                break;
-        } while (!last);
-    }
-
-    if (err <= 0 && out_finish(&s) != 0)
-        err = 1;
-    if (err <= 0)
-        *outcnt = s.outcnt;
     return err;
 }

@@ -4,19 +4,19 @@
 
 #include <vector>
 
-#include "XtchTypes.h"
+#include "XtcTypes.h"
 
 class Gfx;
 
 // Path ends in ".xtc", case-insensitive.
-bool isXtchPath(const char* path);
+bool isXtcPath(const char* path);
 
 // Streaming XTC reader. The source file stays open while the book is open
 // so page turns do not re-walk FAT; close() releases it.
-class XtchBook {
+class XtcBook {
  public:
-  XtchBook() = default;
-  ~XtchBook();
+  XtcBook() = default;
+  ~XtcBook();
 
   // Allocate the decoded-page scratch buffer from a still-contiguous heap.
   // Call from setup() before display.begin() so the framebuffer cannot split
@@ -27,20 +27,17 @@ class XtchBook {
   // WifiSession::end() — this heap cannot be unfragmented in place.
   static void releaseScratchBuffers();
 
-  xtch::Error open(const char* path);
+  xtc::Error open(const char* path);
   void close();
   bool isOpen() const { return opened; }
 
   uint16_t pageCount() const { return header.pageCount; }
   const char* title() const { return bookTitle; }
-  const char* path() const { return filepath; }
-  xtch::Error lastError() const { return error; }
+  xtc::Error lastError() const { return error; }
 
-  // Header flag only; getChapters() parses once and caches.
-  bool hasChapters() const { return chaptersAvailable; }
   // True after getChapters() if the table was present but could not be read.
   bool chapterReadFailed() const { return chaptersBroken; }
-  const std::vector<xtch::ChapterInfo>& getChapters();
+  const std::vector<xtc::ChapterInfo>& getChapters();
 
   // Paints the page with one black-and-white refresh. Caller must not present() on success.
   // pagesUntilFullRefresh is decremented each call and reset to refreshFrequency at the periodic full refresh.
@@ -54,12 +51,12 @@ class XtchBook {
   char filepath[512]{};
   char bookTitle[128]{};
   HalFile file;
-  xtch::Header header{};
+  xtc::Header header{};
   uint16_t defaultWidth = 0;
   uint16_t defaultHeight = 0;
   bool opened = false;
-  xtch::Error error = xtch::Error::Ok;
-  std::vector<xtch::ChapterInfo> chapters;
+  xtc::Error error = xtc::Error::Ok;
+  std::vector<xtc::ChapterInfo> chapters;
   bool chaptersAvailable = false;
   bool chaptersLoaded = false;
   bool chaptersBroken = false;
@@ -74,7 +71,7 @@ class XtchBook {
   // book length. Refilled on miss (draw, prefetch N+1, or jump).
   static constexpr uint16_t kPageTableWindowSize = 64;
   static constexpr uint16_t kPageTableLookbehind = 4;
-  xtch::PageTableEntry pageTableWindow[kPageTableWindowSize]{};
+  xtc::PageTableEntry pageTableWindow[kPageTableWindowSize]{};
   uint32_t pageTableWindowStart = 0;
   uint16_t pageTableWindowCount = 0;
 
@@ -90,19 +87,17 @@ class XtchBook {
 
   bool ensureOpen();
   void closeFile();
-  xtch::Error readHeader();
-  xtch::Error readMetadata();
-  xtch::Error loadPageTable();
+  xtc::Error readHeader();
+  xtc::Error readMetadata();
+  xtc::Error loadPageTable();
   bool ensurePageTableWindow(uint32_t pageIndex);
   // PageOutOfRange when the index is past pageCount. ReadError / FileNotFound
   // when the row cannot be read. CorruptedHeader when the table offset is 0.
-  xtch::Error readPageTableEntry(uint32_t pageIndex, xtch::PageInfo& info);
+  xtc::Error readPageTableEntry(uint32_t pageIndex, xtc::PageInfo& info);
   uint32_t clusterLruLookup(uint32_t pageIndex);
   void clusterLruRemember(uint32_t pageIndex, uint32_t cluster);
-  xtch::Error loadPageData(uint32_t pageIndex);
+  xtc::Error loadPageData(uint32_t pageIndex, const xtc::PageInfo& page);
   // Uncompressed XTG body size: one row-major plane.
   size_t decodedBitmapBytes(uint16_t width, uint16_t height) const;
-  bool drawMonoPage(Gfx& gfx, uint32_t pageIndex, uint16_t pageWidth, uint16_t pageHeight, bool prefetched,
-                    uint32_t tPage, int& pagesUntilFullRefresh, int refreshFrequency);
   void readChapters();
 };

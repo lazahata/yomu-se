@@ -2,22 +2,22 @@
 
 #include <Gfx.h>
 #include <Logging.h>
-#include <Memory.h>
 
 #include <algorithm>
 #include <cstdio>
 
-#include "core/UiList.h"
-#include "core/UiText.h"
-#include "core/fontIds.h"
+#include "app/WifiSession.h"
 #include "network/WifiCredentialStore.h"
-#include "network/WifiSession.h"
 #include "screens/FileTransferScreen.h"
 #include "screens/KeyboardScreen.h"
+#include "ui/UiText.h"
+#include "ui/UiWidgets.h"
+#include "ui/fontIds.h"
 
 void WifiListScreen::onEnter() {
   Screen::onEnter();
   WifiSession::begin();
+  wifiCredentials.load();
   state = State::Scanning;
   networks.clear();
   index = 0;
@@ -37,16 +37,9 @@ void WifiListScreen::onExit() {
 }
 
 bool WifiListScreen::promptPassword() {
-  auto keyboard = makeUniqueNoThrow<KeyboardScreen>(gfx, input, *this, uiText::wifiPassword,
-                                                    WifiCredentialStore::kPasswordLen - 1, /*passwordMode=*/false);
-  if (!keyboard) {
-    LOG_ERR("WIFI", "OOM: keyboard");
-    setNotice(uiText::outOfMemory);
-    return false;
-  }
-  notice = nullptr;
-  push(std::move(keyboard));
-  return true;
+  return pushNew<KeyboardScreen>(
+      "keyboard", uiText::tr().wifiPassword, WifiCredentialStore::kPasswordLen - 1,
+      [this](const std::string& password) { onPasswordEntered(password); }, [this]() { showNetworkList(); });
 }
 
 void WifiListScreen::showNetworkList() {
@@ -139,14 +132,8 @@ void WifiListScreen::onPasswordEntered(const std::string& password) {
   startConnecting(password.c_str());
 }
 
-void WifiListScreen::onPasswordCancelled() { showNetworkList(); }
-
 void WifiListScreen::onConnectFailed() {
-  if (usedSavedPassword) {
-    state = State::ClearPassword;
-  } else {
-    state = State::Failed;
-  }
+  state = usedSavedPassword ? State::ClearPassword : State::Failed;
   autoConnecting = false;
   requestCleanRefresh();
   requestUpdate();
@@ -159,22 +146,14 @@ void WifiListScreen::goToFileTransfer() {
   wifiCredentials.setLastConnected(pendingSsid.c_str());
 
   // Release scan results and password before allocating the HTTP server.
-  // FileTransferScreen::onExit() always reboots, so WifiListScreen never resumes.
   std::vector<WifiManager::Network>().swap(networks);
   std::fill(enteredPassword.begin(), enteredPassword.end(), '\0');
   enteredPassword.clear();
   enteredPassword.shrink_to_fit();
 
-  auto transfer = makeUniqueNoThrow<FileTransferScreen>(gfx, input, pendingSsid);
-  if (!transfer) {
-    LOG_ERR("WIFI", "OOM: file transfer");
-    setNotice(uiText::outOfMemory);
-    // Stay on Connecting and pollConnect() would call this every tick.
+  if (!pushNew<FileTransferScreen>("file transfer", pendingSsid)) {
     showNetworkList();
-    return;
   }
-  notice = nullptr;
-  push(std::move(transfer));
 }
 
 void WifiListScreen::loop() {
@@ -255,56 +234,50 @@ void WifiListScreen::loop() {
 }
 
 void WifiListScreen::render() {
+  const auto& t = uiText::tr();
   gfx.clear(false);
-  gfx.drawCenteredText(FONT_UI_BOLD, 24, uiText::wifi);
+  gfx.drawCenteredText(FONT_UI_BOLD, 24, t.wifi);
 
   switch (state) {
-    case State::Scanning:
-      gfx.drawCenteredText(FONT_UI, gfx.height() / 2,
-                           wifiCredentials.hasAny() ? uiText::lookingForSavedWifi : uiText::scanning);
-      if (wifiCredentials.hasAny()) {
-        gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 36, uiText::confirmToPickNetwork);
-      }
+    case State::Scanning: {
+      const char* lines[] = {wifiCredentials.hasAny() ? t.lookingForSavedWifi : t.scanning,
+                             wifiCredentials.hasAny() ? t.confirmToPickNetwork : nullptr};
+      ui::drawCenteredLines(gfx, lines, 2, false, 36);
       break;
+    }
     case State::NetworkList: {
       if (networks.empty()) {
-        gfx.drawCenteredText(FONT_UI, gfx.height() / 2, uiText::noNetworks);
+        gfx.drawCenteredText(FONT_UI, gfx.height() / 2, t.noNetworks);
         break;
       }
-      const int rowH = gfx.lineHeight(FONT_UI) + 8;
-      const int top = 64;
-      const int rows = (gfx.height() - top - (notice ? 48 : 24)) / rowH;
-      ui::followWindow(window, index, rows);
-      const int last = std::min(window + rows, static_cast<int>(networks.size()));
       char label[80];
-      for (int i = window; i < last; ++i) {
-        const auto& net = networks[static_cast<size_t>(i)];
-        const bool saved = wifiCredentials.find(net.ssid.c_str()) != nullptr;
-        const char* mark = saved ? uiText::savedMark : (net.encrypted ? uiText::lockedMark : "");
-        snprintf(label, sizeof(label), "%s%s", net.ssid.c_str(), mark);
-        ui::drawRow(gfx, top + (i - window) * rowH, rowH, label, i == index);
-      }
+      ui::drawWindowedList(gfx, 64, notice ? 48 : 24, static_cast<int>(networks.size()), index, window,
+                           [&](const int i) {
+                             const auto& net = networks[static_cast<size_t>(i)];
+                             const bool saved = wifiCredentials.find(net.ssid.c_str()) != nullptr;
+                             const char* mark = saved ? t.savedMark : (net.encrypted ? t.lockedMark : "");
+                             snprintf(label, sizeof(label), "%s%s", net.ssid.c_str(), mark);
+                             return label;
+                           });
       break;
     }
     case State::Connecting: {
       char msg[80];
-      snprintf(msg, sizeof(msg), uiText::connectingTo, pendingSsid.c_str());
-      gfx.drawCenteredText(FONT_UI, gfx.height() / 2, msg);
-      if (autoConnecting) {
-        gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 36, uiText::confirmToPickNetwork);
-      }
+      snprintf(msg, sizeof(msg), t.connectingTo, pendingSsid.c_str());
+      const char* lines[] = {msg, autoConnecting ? t.confirmToPickNetwork : nullptr};
+      ui::drawCenteredLines(gfx, lines, 2, false, 36);
       break;
     }
-    case State::Failed:
-      gfx.drawCenteredText(FONT_UI, gfx.height() / 2 - 20, uiText::connectionFailed);
-      gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 20, uiText::confirmRetry);
+    case State::Failed: {
+      const char* lines[] = {t.connectionFailed, t.confirmRetry};
+      ui::drawCenteredLines(gfx, lines, 2, false, 40);
       break;
-    case State::ClearPassword:
-      gfx.drawCenteredText(FONT_UI_BOLD, gfx.height() / 2 - 52, uiText::connectionFailed);
-      gfx.drawCenteredText(FONT_UI, gfx.height() / 2 - 14, pendingSsid.c_str());
-      gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 24, uiText::confirmClearPassword);
-      gfx.drawCenteredText(FONT_UI, gfx.height() / 2 + 64, uiText::backToKeepPassword);
+    }
+    case State::ClearPassword: {
+      const char* lines[] = {t.connectionFailed, pendingSsid.c_str(), t.confirmClearPassword, t.backToKeepPassword};
+      ui::drawCenteredLines(gfx, lines, 4, true, 38);
       break;
+    }
   }
 
   drawNotice();

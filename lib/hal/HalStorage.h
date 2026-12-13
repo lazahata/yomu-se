@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <string>
 
 #include "X3Pins.h"
 
@@ -23,7 +22,7 @@ class HalStorage {
   uint32_t spiHz() const { return currentSpiHz; }
 
   // Read up to `bufferSize - 1` bytes into `buffer`, null-terminating it.
-  size_t readFileToBuffer(const char* path, char* buffer, size_t bufferSize, size_t maxBytes = 0);
+  size_t readFileToBuffer(const char* path, char* buffer, size_t bufferSize);
   // Write `data` to `tmpPath`, sync, close, and rename over `path`.
   bool writeFileAtomic(const char* path, const char* tmpPath, const void* data, size_t len);
   bool ensureDirectoryExists(const char* path);
@@ -36,9 +35,7 @@ class HalStorage {
   bool rmdir(const char* path);
 
   bool openFileForRead(const char* moduleName, const char* path, HalFile& file);
-  bool openFileForRead(const char* moduleName, const std::string& path, HalFile& file);
   bool openFileForWrite(const char* moduleName, const char* path, HalFile& file);
-  bool openFileForWrite(const char* moduleName, const std::string& path, HalFile& file);
 
   static HalStorage& getInstance() { return instance; }
 

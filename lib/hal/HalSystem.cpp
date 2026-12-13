@@ -28,7 +28,7 @@ struct StackFrame {
 };
 
 void clearPanic();
-std::string getPanicInfo(bool full);
+std::string getPanicInfo();
 }  // namespace HalSystem
 
 RTC_NOINIT_ATTR char panicMessage[256];
@@ -118,7 +118,7 @@ void begin() {
 
 void checkPanic() {
   if (isRebootFromPanic()) {
-    auto panicInfo = getPanicInfo(true);
+    auto panicInfo = getPanicInfo();
     auto file = Storage.open("/crash_report.txt", O_WRITE | O_CREAT | O_TRUNC);
     if (file) {
       const size_t written = file.write(panicInfo.c_str(), panicInfo.size());
@@ -145,41 +145,37 @@ void clearPanic() {
   clearLastLogs();
 }
 
-std::string getPanicInfo(bool full) {
+std::string getPanicInfo() {
   const bool captured = panicCaptureMarker == PANIC_CAPTURE_MAGIC;
   const std::string reason = captured ? std::string(panicMessage, strnlen(panicMessage, sizeof(panicMessage)))
                                       : std::string("(panic without captured details)");
-  if (!full) {
-    return reason;
-  } else {
-    std::string info;
-    info.reserve(2048);
+  std::string info;
+  info.reserve(2048);
 
-    info += "yomu version: " YOMU_VERSION;
-    info += "\n\nPanic reason: " + reason;
-    info += "\n\nLast logs:\n" + getLastLogs();
-    info += "\n\nStack memory:\n";
+  info += "yomu version: " YOMU_VERSION;
+  info += "\n\nPanic reason: " + reason;
+  info += "\n\nLast logs:\n" + getLastLogs();
+  info += "\n\nStack memory:\n";
 
-    auto toHex = [](uint32_t value) {
-      char buffer[9];
-      snprintf(buffer, sizeof(buffer), "%08" PRIX32, value);
-      return std::string(buffer);
-    };
-    if (captured) {
-      for (size_t i = 0; i < MAX_PANIC_STACK_DEPTH; i++) {
-        if (panicStack[i].sp == 0) {
-          break;
-        }
-        info += "0x" + toHex(panicStack[i].sp) + ": ";
-        for (size_t j = 0; j < 8; j++) {
-          info += "0x" + toHex(panicStack[i].spp[j]) + " ";
-        }
-        info += "\n";
+  auto toHex = [](uint32_t value) {
+    char buffer[9];
+    snprintf(buffer, sizeof(buffer), "%08" PRIX32, value);
+    return std::string(buffer);
+  };
+  if (captured) {
+    for (size_t i = 0; i < MAX_PANIC_STACK_DEPTH; i++) {
+      if (panicStack[i].sp == 0) {
+        break;
       }
+      info += "0x" + toHex(panicStack[i].sp) + ": ";
+      for (size_t j = 0; j < 8; j++) {
+        info += "0x" + toHex(panicStack[i].spp[j]) + " ";
+      }
+      info += "\n";
     }
-
-    return info;
   }
+
+  return info;
 }
 
 bool isRebootFromPanic() {

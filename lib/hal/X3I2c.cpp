@@ -16,10 +16,16 @@ void ensureBus() {
 }
 
 bool writeReg(const uint8_t addr, const uint8_t reg, const uint8_t value) {
+  return writeRegs(addr, reg, &value, 1);
+}
+
+bool writeRegs(const uint8_t addr, const uint8_t reg, const uint8_t* src, const uint8_t len) {
   ensureBus();
   Wire.beginTransmission(addr);
   Wire.write(reg);
-  Wire.write(value);
+  if (len > 0 && src != nullptr) {
+    Wire.write(src, len);
+  }
   return Wire.endTransmission() == 0;
 }
 

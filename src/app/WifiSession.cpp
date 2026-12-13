@@ -1,16 +1,16 @@
-#include "network/WifiSession.h"
+#include "app/WifiSession.h"
 
 #include <Arduino.h>
 #include <Gfx.h>
 #include <Logging.h>
-#include <Xtch.h>
+#include <Xtc.h>
 
-#include "core/SdLog.h"
-#include "core/UiText.h"
-#include "core/fontIds.h"
+#include "app/SdLog.h"
 #include "network/WifiManager.h"
+#include "ui/UiText.h"
+#include "ui/fontIds.h"
 
-void WifiSession::begin() { XtchBook::releaseScratchBuffers(); }
+void WifiSession::begin() { XtcBook::releaseScratchBuffers(); }
 
 [[noreturn]] void WifiSession::end(Gfx& gfx) {
   wifiManager.disconnect();
@@ -18,7 +18,7 @@ void WifiSession::begin() { XtchBook::releaseScratchBuffers(); }
   sdlog::flush();
   // E-ink holds this frame across ESP.restart() until Home paints.
   gfx.clear(false);
-  gfx.drawCenteredText(FONT_UI, gfx.height() / 2, uiText::loading);
+  gfx.drawCenteredText(FONT_UI, gfx.height() / 2, uiText::tr().loading);
   gfx.present(HalDisplay::HALF_REFRESH);
   delay(50);
   ESP.restart();

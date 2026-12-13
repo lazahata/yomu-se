@@ -1,8 +1,13 @@
 #pragma once
 
-#include <memory>
+#include <Logging.h>
+#include <Memory.h>
 
-#include "core/MappedInput.h"
+#include <memory>
+#include <utility>
+
+#include "app/MappedInput.h"
+#include "ui/UiText.h"
 
 class Gfx;
 
@@ -30,16 +35,25 @@ class Screen {
   virtual bool blocksSleep() const { return false; }
 
   void requestUpdate();
-  // levels > 1 pops through intermediate screens without resuming them
-  // (e.g. jump straight back to the reader, skipping a menu two levels up).
+  // levels > 1 pops through intermediate screens without resuming them.
   void finish(int levels = 1);
   void push(std::unique_ptr<Screen> screen);
   void goHome();
-  bool goToReader(const char* path);
-  bool goToBrowser();
-  bool goToSettings();
-  bool goToFirmwareUpdate(bool recovery = false);
-  bool goToWifiFileTransfer();
+
+  // Allocates a child screen with nothrow new, logs + shows OOM notice on
+  // failure, clears notice and pushes on success.
+  template <typename T, typename... Args>
+  bool pushNew(const char* tag, Args&&... args) {
+    auto screen = makeUniqueNoThrow<T>(gfx, input, std::forward<Args>(args)...);
+    if (!screen) {
+      LOG_ERR("SCR", "OOM: %s", tag);
+      setNotice(uiText::tr().outOfMemory);
+      return false;
+    }
+    notice = nullptr;
+    push(std::move(screen));
+    return true;
+  }
 
   // HALF_REFRESH on the first paint after enter/resume, FAST afterwards.
   void presentUi();

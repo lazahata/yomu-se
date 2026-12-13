@@ -25,7 +25,7 @@ class HalDisplay {
   void begin();
 
   void clearScreen(uint8_t color = 0xFF) const;
-  void displayBuffer(RefreshMode mode = RefreshMode::FAST_REFRESH, bool turnOffScreen = false);
+  void displayBuffer(RefreshMode mode = RefreshMode::FAST_REFRESH);
 
   // Optional poll during blocking BUSY waits (button edges the main loop would miss).
   void setBusyWaitSliceHook(bool (*sliceHook)(int8_t busyPin, uint8_t busyLevel)) { _busyWaitSliceHook = sliceHook; }
@@ -56,9 +56,9 @@ class HalDisplay {
   void initUc8279();
   void loadUc8253BankCdi(uint8_t cdi0, uint8_t cdi1, const x3lut::Uc8253Bank& bank);
   void loadUc8279Bank(const uint8_t (*bank)[43]);
-  void triggerRefresh(bool turnOff);
-  void displayUc8253(RefreshMode mode, bool turnOff);
-  void displayUc8279(RefreshMode mode, bool turnOff);
+  void triggerRefresh();
+  void displayUc8253(RefreshMode mode);
+  void displayUc8279(RefreshMode mode);
 
   uint8_t* _frameBuffer = nullptr;
   bool (*_busyWaitSliceHook)(int8_t busyPin, uint8_t busyLevel) = nullptr;

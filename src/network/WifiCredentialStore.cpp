@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "app/Settings.h"
+
 WifiCredentialStore wifiCredentials;
 
 namespace {
@@ -61,7 +63,7 @@ void WifiCredentialStore::load() {
 }
 
 void WifiCredentialStore::save() const {
-  Storage.ensureDirectoryExists("/.yomu");
+  Storage.ensureDirectoryExists(Settings::kDir);
   constexpr const char* kTmpPath = "/.yomu/wifi.bin.tmp";
   if (!Storage.writeFileAtomic(kPath, kTmpPath, this, sizeof(*this))) {
     LOG_ERR("WIFI", "Could not save %s", kPath);
@@ -107,25 +109,24 @@ void WifiCredentialStore::addOrUpdate(const char* ssid, const char* password) {
     }
   }
 
+  Entry* target = nullptr;
   for (auto& slot : slots) {
     if (!slot.used) {
-      snprintf(slot.ssid, sizeof(slot.ssid), "%s", ssid);
-      snprintf(slot.password, sizeof(slot.password), "%s", password ? password : "");
-      slot.used = true;
-      save();
-      return;
+      target = &slot;
+      break;
     }
   }
-
-  // Full: evict round-robin so one bad network can't permanently block new saves.
-  Entry& victim = slots[nextEvict % kMaxNetworks];
-  if (sameSsid(victim.ssid, lastConnectedSsid)) {
-    lastConnectedSsid[0] = '\0';
+  if (!target) {
+    // Full: evict round-robin so one bad network can't permanently block new saves.
+    target = &slots[nextEvict % kMaxNetworks];
+    if (sameSsid(target->ssid, lastConnectedSsid)) {
+      lastConnectedSsid[0] = '\0';
+    }
+    nextEvict = (nextEvict + 1) % kMaxNetworks;
   }
-  snprintf(victim.ssid, sizeof(victim.ssid), "%s", ssid);
-  snprintf(victim.password, sizeof(victim.password), "%s", password ? password : "");
-  victim.used = true;
-  nextEvict = (nextEvict + 1) % kMaxNetworks;
+  snprintf(target->ssid, sizeof(target->ssid), "%s", ssid);
+  snprintf(target->password, sizeof(target->password), "%s", password ? password : "");
+  target->used = true;
   save();
 }
 

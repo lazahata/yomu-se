@@ -13,7 +13,7 @@ class WifiManager {
     bool encrypted;
   };
 
-  enum class ConnectState { Idle, Connecting, Connected, Failed };
+  enum class ConnectState { Connecting, Connected, Failed };
 
   static constexpr unsigned long kConnectTimeoutMs = 15000;
   static constexpr unsigned long kAutoConnectTimeoutMs = 8000;
@@ -29,11 +29,18 @@ class WifiManager {
   void abortConnect();
   // Advances connection state; call every loop() while Connecting.
   ConnectState pollConnect();
+  // Configures radio for sustained HTTP transfers (no modem-sleep, reconnect
+  // enabled, 15 dBm TX power to keep the shared SD rail clean).
+  void prepareForTransfer();
+  bool isConnected() const;
+  int rssi() const;
+  std::string localIp() const;
   void disconnect();
 
  private:
   unsigned long connectStartMs = 0;
   unsigned long connectTimeoutMs = kConnectTimeoutMs;
+  bool connectFailed = false;
 };
 
 extern WifiManager wifiManager;

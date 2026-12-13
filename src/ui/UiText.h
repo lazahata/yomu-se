@@ -1,9 +1,9 @@
 #pragma once
 
-#include <XtchTypes.h>
+#include <cstdint>
 
 // On-device UI copy. CJK must fit firmware jp_12 (Noto Sans JP ideographs + kana).
-// English / Japanese / Chinese. `apply()` after settings.language changes.
+// English / Japanese / Chinese. Call apply() after settings.language changes.
 #define UI_STRINGS(X)                                                                                                 \
   X(continueReading, "Continue", "続きから", "继续阅读")                                                              \
   X(browse, "Library", "本棚", "书架")                                                                                \
@@ -81,13 +81,19 @@
 
 namespace uiText {
 
-#define UI_EXTERN(name, en, ja, zh) extern const char* name;
-UI_STRINGS(UI_EXTERN)
-#undef UI_EXTERN
+struct Strings {
+#define UI_FIELD(name, en, ja, zh) const char* name;
+  UI_STRINGS(UI_FIELD)
+#undef UI_FIELD
+  const char* languageName;
+};
+
+inline constexpr int kLanguageCount = 3;
+inline constexpr const char* kLanguageNames[kLanguageCount] = {"English", "日本語", "中文"};
+
+extern const Strings* current;
+inline const Strings& tr() { return *current; }
 
 void apply();
-extern const char* languageName;
-const char* error(const char* en);
-const char* xtchError(xtch::Error err);
 
 }  // namespace uiText

@@ -10,23 +10,18 @@
 #include <Logging.h>
 #include <WiFi.h>
 #include <X3Pins.h>
-#include <Xtch.h>
+#include <Xtc.h>
 #include <builtinFonts/all.h>
-#include <driver/gpio.h>
 #include <esp_ota_ops.h>
 
-#include "core/MappedInput.h"
-#include "core/Power.h"
-#include "core/ScreenManager.h"
-#include "core/SdLog.h"
-#include "core/Settings.h"
-#include "core/UiText.h"
-#include "core/fontIds.h"
-#include "network/WifiCredentialStore.h"
-
-#ifndef YOMU_VERSION
-#define YOMU_VERSION "dev"
-#endif
+#include "app/MappedInput.h"
+#include "app/Power.h"
+#include "app/SdLog.h"
+#include "app/Settings.h"
+#include "app/Version.h"
+#include "ui/ScreenManager.h"
+#include "ui/UiText.h"
+#include "ui/fontIds.h"
 
 Gfx gfx(display);
 MappedInput mappedInput(gpio);
@@ -54,17 +49,6 @@ static void logBoot(HalGPIO::WakeupReason wakeupReason) {
           display.panelName(), gpio.shortName(), wakeupName(wakeupReason), static_cast<int>(esp_reset_reason()),
           static_cast<unsigned>(powerManager.getBatteryPercentage()), HalSystem::isRebootFromPanic() ? 1 : 0,
           gpio.isUsbConnected() ? 1 : 0);
-}
-
-// GPIO13 powers the X3 SD rail and latches the battery. A plain output drops
-// if the rail sags during a long write, which cuts power and comes back as a
-// power-on reset. The pad hold keeps the level; sleep releases it first.
-static void holdX3PowerRail() {
-  const gpio_num_t rail = static_cast<gpio_num_t>(x3::kSdPowerPin);
-  gpio_hold_dis(rail);
-  gpio_set_direction(rail, GPIO_MODE_OUTPUT);
-  gpio_set_level(rail, 1);
-  gpio_hold_en(rail);
 }
 
 // A card from the previous directory name still opens.
@@ -101,9 +85,9 @@ void setup() {
 
   HalSystem::begin();
   gpio.begin();
-  // Page buffer first, framebuffer second: see XtchBook::reserveScratchBuffers.
+  // Page buffer first, framebuffer second: see XtcBook::reserveScratchBuffers.
   // WifiSession::end() restarts so this runs again on a clean heap.
-  XtchBook::reserveScratchBuffers(x3::kDisplayWidth, x3::kDisplayHeight);
+  XtcBook::reserveScratchBuffers(x3::kDisplayWidth, x3::kDisplayHeight);
   powerManager.begin();
   halTiltSensor.begin();
   halClock.begin();
@@ -111,14 +95,14 @@ void setup() {
   const auto wakeupReason = gpio.getWakeupReason();
 
   if (!Storage.begin()) {
-    holdX3PowerRail();
+    powerManager.latchPowerRail();
     logBoot(wakeupReason);
     LOG_ERR("MAIN", "SD init failed");
     setupDisplayAndFonts();
-    screenManager.showMessage(uiText::sdCardError, true);
+    screenManager.showMessage(uiText::tr().sdCardError, true);
     return;
   }
-  holdX3PowerRail();
+  powerManager.latchPowerRail();
   // Dump any retained panic report before boot logs rotate the 16-line RTC ring buffer.
   HalSystem::checkPanic();
   // Rename a legacy card before the log sink creates /.yomu.
@@ -130,7 +114,6 @@ void setup() {
 
   settings.load();
   uiText::apply();
-  wifiCredentials.load();
 
   bool recoveryFirmware = false;
   switch (wakeupReason) {
@@ -155,7 +138,7 @@ void setup() {
       LOG_INF("MAIN", "USB-power wake, sleeping");
       sdlog::flush();
       Storage.shutdown();
-      powerManager.startDeepSleep(gpio);
+      powerManager.startDeepSleep();
       break;
     default:
       // Allow recovery on boot-loops (WakeupReason::Other) if Up is held.
@@ -186,7 +169,7 @@ void setup() {
     return;
   }
 
-  if (wakeupReason == HalGPIO::WakeupReason::PowerButton && isXtchPath(settings.lastBookPath) &&
+  if (wakeupReason == HalGPIO::WakeupReason::PowerButton && isXtcPath(settings.lastBookPath) &&
       Storage.exists(settings.lastBookPath)) {
     LOG_INF("MAIN", "Resume %s", settings.lastBookPath);
     if (!screenManager.goToReader(settings.lastBookPath)) {

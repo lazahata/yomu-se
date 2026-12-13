@@ -1,27 +1,29 @@
 #pragma once
 
-#include <XtchTypes.h>
+#include <XtcTypes.h>
 
+#include <functional>
 #include <vector>
 
-#include "core/Screen.h"
-
-class ReaderScreen;
+#include "ui/Screen.h"
 
 class ChapterSelectionScreen final : public Screen {
-  ReaderScreen& reader;
-  const std::vector<xtch::ChapterInfo>& chapters;
+ public:
+  using OnSelectPage = std::function<void(uint32_t)>;
+
+  ChapterSelectionScreen(Gfx& gfx, MappedInput& input, const std::vector<xtc::ChapterInfo>& chapterList,
+                         uint32_t currentPage, uint16_t pageCount, OnSelectPage onSelectPage,
+                         bool unreadable = false);
+  void loop() override;
+  void render() override;
+
+ private:
+  const std::vector<xtc::ChapterInfo>& chapters;
   uint32_t currentPage;
   uint16_t pageCount;
+  OnSelectPage onSelectPage;
   int index = 0;
   int window = 0;
 
   void activate();
-
- public:
-  ChapterSelectionScreen(Gfx& gfx, MappedInput& input, ReaderScreen& reader,
-                         const std::vector<xtch::ChapterInfo>& chapterList, uint32_t currentPage,
-                         uint16_t pageCount, bool unreadable = false);
-  void loop() override;
-  void render() override;
 };

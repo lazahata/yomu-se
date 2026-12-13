@@ -4,56 +4,55 @@
 #include <Logging.h>
 #include <WiFi.h>
 #include <WiFiClient.h>
+#include <esp_sntp.h>
+#include <time.h>
 
 #include <cstdlib>
 #include <cstring>
 
-#include "core/Settings.h"
+#include "app/Settings.h"
 
 namespace {
 bool secondsToBiased(const int seconds, uint8_t& out) {
   const int quarters = seconds >= 0 ? (seconds + 450) / 900 : (seconds - 450) / 900;
-  const int biased = quarters + 48;
-  if (biased < 0 || biased > 104) {
+  const int biased = quarters + Settings::kUtcOffsetBias;
+  if (biased < 0 || biased > Settings::kUtcOffsetMax) {
     return false;
   }
   out = static_cast<uint8_t>(biased);
   return true;
 }
 
-bool parseOffsetJson(const char* body, uint8_t& out) {
-  if (!body) {
-    return false;
-  }
-  const char* p = strstr(body, "\"offset\"");
-  if (p) {
-    p = strchr(p + 8, ':');
-    if (p) {
-      ++p;
-      while (*p == ' ' || *p == '\t') {
-        ++p;
-      }
-      char* end = nullptr;
-      const long secs = strtol(p, &end, 10);
-      if (end != p && (*end == ',' || *end == '}' || *end == ' ' || *end == '\t' || *end == '\r' || *end == '\n' ||
-                       *end == '\0')) {
-        return secondsToBiased(static_cast<int>(secs), out);
-      }
-    }
-  }
-  p = strstr(body, "\"utc_offset\"");
+const char* findJsonValue(const char* body, const char* key) {
+  const char* p = strstr(body, key);
   if (!p) {
-    return false;
+    return nullptr;
   }
-  p = strchr(p + 12, ':');
+  p = strchr(p + strlen(key), ':');
   if (!p) {
-    return false;
+    return nullptr;
   }
   ++p;
   while (*p == ' ' || *p == '\t') {
     ++p;
   }
-  if (*p != '"') {
+  return p;
+}
+
+bool parseOffsetJson(const char* body, uint8_t& out) {
+  if (!body) {
+    return false;
+  }
+  if (const char* p = findJsonValue(body, "\"offset\"")) {
+    char* end = nullptr;
+    const long secs = strtol(p, &end, 10);
+    if (end != p && (*end == ',' || *end == '}' || *end == ' ' || *end == '\t' || *end == '\r' || *end == '\n' ||
+                     *end == '\0')) {
+      return secondsToBiased(static_cast<int>(secs), out);
+    }
+  }
+  const char* p = findJsonValue(body, "\"utc_offset\"");
+  if (!p || *p != '"') {
     return false;
   }
   ++p;
@@ -88,60 +87,26 @@ bool parseOffsetJson(const char* body, uint8_t& out) {
   return secondsToBiased(sign * static_cast<int>(hours * 3600 + mins * 60), out);
 }
 
-// http://host[:port]/path  — plain TCP. HTTPS is not linked.
-bool parseHttpUrl(const char* url, char* host, const size_t hostSize, uint16_t& port, const char*& path) {
-  constexpr char kScheme[] = "http://";
-  if (!url || strncmp(url, kScheme, sizeof(kScheme) - 1) != 0) {
-    return false;
-  }
-  const char* start = url + (sizeof(kScheme) - 1);
-  const char* slash = strchr(start, '/');
-  const char* hostEnd = slash ? slash : start + strlen(start);
-  const char* colon = nullptr;
-  for (const char* c = start; c < hostEnd; ++c) {
-    if (*c == ':') {
-      colon = c;
-    }
-  }
-  const size_t hostLen = static_cast<size_t>((colon ? colon : hostEnd) - start);
-  if (hostLen == 0 || hostLen >= hostSize) {
-    return false;
-  }
-  memcpy(host, start, hostLen);
-  host[hostLen] = '\0';
-  port = 80;
-  if (colon) {
-    const int parsed = atoi(colon + 1);
-    if (parsed <= 0 || parsed > 65535) {
-      return false;
-    }
-    port = static_cast<uint16_t>(parsed);
-  }
-  path = slash ? slash : "/";
-  return true;
-}
+struct HttpEndpoint {
+  const char* host;
+  const char* path;
+};
 
-bool httpGetBody(const char* url, char* buf, const size_t bufSize) {
+// Plain HTTP on port 80; HTTPS is not linked.
+bool httpGetBody(const HttpEndpoint& ep, char* buf, const size_t bufSize) {
   if (bufSize < 2) {
-    return false;
-  }
-  char host[96];
-  uint16_t port = 80;
-  const char* path = "/";
-  if (!parseHttpUrl(url, host, sizeof(host), port, path)) {
-    LOG_ERR("CLK", "Bad URL %s", url ? url : "");
     return false;
   }
 
   WiFiClient client;
-  if (!client.connect(host, port, 3000)) {
-    LOG_ERR("CLK", "Connect %s:%u failed", host, port);
+  if (!client.connect(ep.host, 80, 3000)) {
+    LOG_ERR("CLK", "Connect %s:80 failed", ep.host);
     return false;
   }
   client.print("GET ");
-  client.print(path);
+  client.print(ep.path);
   client.print(" HTTP/1.0\r\nHost: ");
-  client.print(host);
+  client.print(ep.host);
   client.print("\r\nConnection: close\r\n\r\n");
 
   char line[160];
@@ -192,7 +157,7 @@ bool httpGetBody(const char* url, char* buf, const size_t bufSize) {
   }
   client.stop();
   if (status != 200 || bodyLen == 0) {
-    LOG_ERR("CLK", "GET %s -> %d (%u bytes)", url, status, static_cast<unsigned>(bodyLen));
+    LOG_ERR("CLK", "GET http://%s%s -> %d (%u bytes)", ep.host, ep.path, status, static_cast<unsigned>(bodyLen));
     return false;
   }
   return true;
@@ -200,17 +165,69 @@ bool httpGetBody(const char* url, char* buf, const size_t bufSize) {
 
 bool fetchTimezoneOffset(uint8_t& out) {
   char body[512];
-  constexpr const char* kUrls[] = {"http://ip-api.com/json/?fields=status,offset", "http://worldtimeapi.org/api/ip"};
-  for (const char* url : kUrls) {
-    if (!httpGetBody(url, body, sizeof(body))) {
+  constexpr HttpEndpoint kEndpoints[] = {
+      {"ip-api.com", "/json/?fields=status,offset"},
+      {"worldtimeapi.org", "/api/ip"},
+  };
+  for (const auto& ep : kEndpoints) {
+    if (!httpGetBody(ep, body, sizeof(body))) {
       continue;
     }
     if (parseOffsetJson(body, out)) {
-      LOG_INF("CLK", "Timezone offset q=%u from %s", out, url);
+      LOG_INF("CLK", "Timezone offset q=%u from %s", out, ep.host);
       return true;
     }
   }
   LOG_ERR("CLK", "Timezone lookup failed");
+  return false;
+}
+bool syncRtcFromNtp() {
+  if (!halClock.isAvailable()) {
+    return false;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    LOG_ERR("CLK", "WiFi not connected, cannot sync NTP");
+    return false;
+  }
+
+  LOG_INF("CLK", "Starting NTP sync...");
+  esp_sntp_stop();
+  sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
+  configTzTime("UTC0", "pool.ntp.org", "time.nist.gov");
+
+  for (int i = 0; i < 50; ++i) {
+    if (WiFi.status() != WL_CONNECTED) {
+      LOG_ERR("CLK", "WiFi dropped during NTP sync");
+      esp_sntp_stop();
+      return false;
+    }
+    if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
+      const time_t now = time(nullptr);
+      struct tm timeinfo {};
+      gmtime_r(&now, &timeinfo);
+
+      HalClock::DateTime dt;
+      dt.year = static_cast<uint16_t>(timeinfo.tm_year + 1900);
+      dt.month = static_cast<uint8_t>(timeinfo.tm_mon + 1);
+      dt.day = static_cast<uint8_t>(timeinfo.tm_mday);
+      dt.hour = static_cast<uint8_t>(timeinfo.tm_hour);
+      dt.minute = static_cast<uint8_t>(timeinfo.tm_min);
+      dt.second = static_cast<uint8_t>(timeinfo.tm_sec);
+      dt.weekday = static_cast<uint8_t>(timeinfo.tm_wday);
+
+      const bool ok = halClock.setUtc(dt);
+      esp_sntp_stop();
+      if (ok) {
+        LOG_INF("CLK", "RTC set to %04u-%02u-%02u %02u:%02u:%02u UTC", dt.year, dt.month, dt.day, dt.hour, dt.minute,
+                dt.second);
+      }
+      return ok;
+    }
+    delay(100);
+  }
+
+  LOG_ERR("CLK", "NTP sync timed out");
+  esp_sntp_stop();
   return false;
 }
 }  // namespace
@@ -233,7 +250,7 @@ void ClockSync::onWifiConnected() {
     }
     if (ntpDue) {
       LOG_INF("CLK", "Monthly NTP sync");
-      if (halClock.syncFromNTP()) {
+      if (syncRtcFromNtp()) {
         HalClock::DateTime after{};
         if (halClock.nowUtc(after)) {
           settings.ntpSyncYear = after.year;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 struct Settings {
@@ -13,10 +14,36 @@ struct Settings {
   static constexpr uint8_t kSleep5Min = 5;
   static constexpr uint8_t kSleep10Min = 10;
   static constexpr uint8_t kSleep15Min = 15;
+  static constexpr uint8_t kGyroAutoOffOptions[] = {0, 30, 45, 60};
+  static constexpr uint8_t kTrueSleepOptions[] = {kSleepNone, kSleep5Min, kSleep10Min, kSleep15Min};
+  static constexpr uint8_t kRefreshOptions[] = {1, 5, 10, 15, 20};
   static constexpr uint8_t kLanguageEnglish = 0;
   static constexpr uint8_t kLanguageJapanese = 1;
   static constexpr uint8_t kLanguageChinese = 2;
   static constexpr uint8_t kLanguageUnset = 0xFF;
+  // UTC offset in 15-minute steps: 0 = UTC-12, 48 = UTC+0, 104 = UTC+14.
+  static constexpr uint8_t kUtcOffsetBias = 48;
+  static constexpr uint8_t kUtcOffsetMax = 104;
+
+  template <size_t N>
+  static bool isValidOption(const uint8_t value, const uint8_t (&options)[N]) {
+    for (uint8_t opt : options) {
+      if (opt == value) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  template <size_t N>
+  static uint8_t nextOption(const uint8_t current, const uint8_t (&options)[N]) {
+    for (size_t i = 0; i < N; ++i) {
+      if (options[i] == current) {
+        return options[(i + 1) % N];
+      }
+    }
+    return options[0];
+  }
 
   uint32_t magic = MAGIC;
   uint16_t version = VERSION;
@@ -26,8 +53,8 @@ struct Settings {
   uint8_t tiltPageTurn = 0;  // 0 = off, 1 = on (flick either direction pages forward)
   char lastBookPath[200]{};
   uint8_t trueSleepMinutes = kSleepNone;  // deep sleep; see kSleep*
-  uint8_t clockHasBeenSynced = 0;  // set after a successful NTP write to the RTC
-  uint8_t clockUtcOffsetQ = 48;    // 48 = UTC+0; 15-minute steps, 0 = UTC-12, 104 = UTC+14
+  uint8_t clockHasBeenSynced = 0;  // set once timezone has been looked up or manually set
+  uint8_t clockUtcOffsetQ = kUtcOffsetBias;
   uint16_t ntpSyncYear = 0;        // UTC year of last NTP; 0 = never
   uint8_t ntpSyncMonth = 0;        // 1-12; NTP at most once per calendar month
   char fontFile[80]{};             // unused; kept so a v9 settings.bin does not shift

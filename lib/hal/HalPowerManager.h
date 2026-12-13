@@ -3,8 +3,6 @@
 #include <Arduino.h>
 #include <cstdint>
 
-class HalGPIO;
-
 class HalPowerManager {
   int normalFreq = 0;  // MHz
   bool isLowPower = false;
@@ -20,8 +18,10 @@ class HalPowerManager {
   static constexpr unsigned long BATTERY_POLL_MS = 1500;       // ms
 
   void begin();
+  // Latches the X3 battery/SD rail HIGH with pad hold so long writes don't brown out.
+  void latchPowerRail() const;
   void setPowerSaving(bool enabled);
-  [[noreturn]] void startDeepSleep(HalGPIO& gpio) const;
+  [[noreturn]] void startDeepSleep() const;
   uint16_t getBatteryPercentage() const;
 
   class Lock {

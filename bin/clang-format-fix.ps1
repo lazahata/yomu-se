@@ -5,7 +5,7 @@
 .DESCRIPTION
     Formats all C/C++ source and header files in the repository, excluding
     generated, vendored, and build directories (freeink-sdk, builtinFonts,
-    hyphenation tries, uzlib, .pio, *.generated.h).
+    lib\Xtc\puff.*, .pio, *.generated.h).
 
     The clang-format binary path is resolved once and cached in
     bin/clang-format-fix.local. On first run it checks a default path,
@@ -94,8 +94,6 @@ $clangFormat = Resolve-ClangFormat
 $exclude = @(
     'freeink-sdk'
     'lib\EpdFont\builtinFonts'
-    'lib\Epub\Epub\hyphenation\generated'
-    'lib\uzlib'
     '.pio'
     '.venv'
 )
@@ -104,6 +102,7 @@ function Test-Excluded($fullPath) {
     foreach ($ex in $exclude) {
         if ($fullPath -like "*\$ex\*") { return $true }
     }
+    if ($fullPath -like '*\lib\Xtc\puff.*') { return $true }
     if ($fullPath -like '*.generated.h') { return $true }
     return $false
 }

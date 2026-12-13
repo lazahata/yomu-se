@@ -1,4 +1,4 @@
-#include "Xtch.h"
+#include "Xtc.h"
 
 #include <Gfx.h>
 #include <Logging.h>
@@ -11,15 +11,15 @@
 
 #include "puff.h"
 
-static_assert(sizeof(xtch::Header) == 56, "XTC header is 56 bytes");
-static_assert(sizeof(xtch::PageTableEntry) == 16, "page table entry is 16 bytes");
-static_assert(sizeof(xtch::PageHeader) == 22, "XTG page header is 22 bytes");
+static_assert(sizeof(xtc::Header) == 56, "XTC header is 56 bytes");
+static_assert(sizeof(xtc::PageTableEntry) == 16, "page table entry is 16 bytes");
+static_assert(sizeof(xtc::PageHeader) == 22, "XTG page header is 22 bytes");
 
-uint8_t* XtchBook::pageBuffer = nullptr;
-size_t XtchBook::pageBufferCapacity = 0;
-uint8_t* XtchBook::inflateBuffer = nullptr;
+uint8_t* XtcBook::pageBuffer = nullptr;
+size_t XtcBook::pageBufferCapacity = 0;
+uint8_t* XtcBook::inflateBuffer = nullptr;
 
-bool isXtchPath(const char* path) {
+bool isXtcPath(const char* path) {
   if (!path) {
     return false;
   }
@@ -35,14 +35,14 @@ namespace {
 // no malloc/free at all, which is what was fragmenting the heap: distinctly
 // sized free()/malloc() cycles scattered variously-sized holes through the same
 // region, so a later ~18-20 KB request could fail even with more than that much
-// free heap in aggregate (see XTCH OOM logs with freeHeap >> largestFreeBlock).
+// free heap in aggregate (see XTC OOM logs with freeHeap >> largestFreeBlock).
 constexpr size_t kBufferGrowthBlock = 4096;
 size_t roundUpToBlock(const size_t size) {
   return (size + (kBufferGrowthBlock - 1)) & ~(kBufferGrowthBlock - 1);
 }
 
 void logHeap(const char* what) {
-  LOG_INF("XTCH", "%s: freeHeap=%u largestFreeBlock=%u", what, static_cast<unsigned>(ESP.getFreeHeap()),
+  LOG_INF("XTC", "%s: freeHeap=%u largestFreeBlock=%u", what, static_cast<unsigned>(ESP.getFreeHeap()),
           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
 }
 
@@ -94,27 +94,26 @@ bool growBuffer(uint8_t*& buf, size_t& cap, const size_t needed) {
 }
 }  // namespace
 
-bool XtchBook::reserveScratchBuffers(const uint16_t maxWidth, const uint16_t maxHeight) {
+bool XtcBook::reserveScratchBuffers(const uint16_t maxWidth, const uint16_t maxHeight) {
   // Panel size is landscape; pages are the swapped portrait. Take the larger
   // 1-bit plane so a full-frame page fits either way.
   const size_t asPassed = ((static_cast<size_t>(maxWidth) + 7) / 8) * maxHeight;
   const size_t swapped = ((static_cast<size_t>(maxHeight) + 7) / 8) * maxWidth;
   const size_t bitmapSize = asPassed > swapped ? asPassed : swapped;
-  const size_t totalDecoded = sizeof(xtch::PageHeader) + bitmapSize;
   if (!inflateBuffer) {
     inflateBuffer = static_cast<uint8_t*>(malloc(kInflateChunk));
   }
-  if (growBuffer(pageBuffer, pageBufferCapacity, totalDecoded)) {
+  if (growBuffer(pageBuffer, pageBufferCapacity, bitmapSize)) {
     logHeap("Reserved page buffer");
     return true;
   }
-  LOG_ERR("XTCH", "Failed to reserve page buffer (%lu bytes): freeHeap=%u largestFreeBlock=%u",
-          static_cast<unsigned long>(totalDecoded), static_cast<unsigned>(ESP.getFreeHeap()),
+  LOG_ERR("XTC", "Failed to reserve page buffer (%lu bytes): freeHeap=%u largestFreeBlock=%u",
+          static_cast<unsigned long>(bitmapSize), static_cast<unsigned>(ESP.getFreeHeap()),
           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
   return false;
 }
 
-void XtchBook::releaseScratchBuffers() {
+void XtcBook::releaseScratchBuffers() {
   free(pageBuffer);
   pageBuffer = nullptr;
   pageBufferCapacity = 0;
@@ -123,15 +122,15 @@ void XtchBook::releaseScratchBuffers() {
   logHeap("Released scratch buffers");
 }
 
-XtchBook::~XtchBook() { close(); }
+XtcBook::~XtcBook() { close(); }
 
-void XtchBook::closeFile() {
+void XtcBook::closeFile() {
   if (file.isOpen()) {
     file.close();
   }
 }
 
-void XtchBook::close() {
+void XtcBook::close() {
   closeFile();
   // pageBuffer is intentionally NOT freed here: it's a static scratch buffer
   // sized for the panel's worst-case page, kept alive for the app's lifetime
@@ -153,37 +152,37 @@ void XtchBook::close() {
   chaptersBroken = false;
 }
 
-bool XtchBook::ensureOpen() {
+bool XtcBook::ensureOpen() {
   if (file.isOpen()) {
     return true;
   }
-  return Storage.openFileForRead("XTCH", filepath, file);
+  return Storage.openFileForRead("XTC", filepath, file);
 }
 
-xtch::Error XtchBook::open(const char* path) {
+xtc::Error XtcBook::open(const char* path) {
   close();
   if (!path || path[0] == '\0') {
-    LOG_ERR("XTCH", "Empty path");
-    error = xtch::Error::FileNotFound;
+    LOG_ERR("XTC", "Empty path");
+    error = xtc::Error::FileNotFound;
     return error;
   }
   snprintf(filepath, sizeof(filepath), "%s", path);
 
-  if (!Storage.openFileForRead("XTCH", filepath, file)) {
-    LOG_ERR("XTCH", "Not found %s", filepath);
-    error = xtch::Error::FileNotFound;
+  if (!Storage.openFileForRead("XTC", filepath, file)) {
+    LOG_ERR("XTC", "Not found %s", filepath);
+    error = xtc::Error::FileNotFound;
     return error;
   }
 
   error = readHeader();
-  if (error != xtch::Error::Ok) {
+  if (error != xtc::Error::Ok) {
     closeFile();
     return error;
   }
   chaptersAvailable = (header.hasChapters == 1 && header.pageTableOffset >= sizeof(header));
   if (header.hasMetadata) {
     error = readMetadata();
-    if (error != xtch::Error::Ok) {
+    if (error != xtc::Error::Ok) {
       closeFile();
       return error;
     }
@@ -195,101 +194,101 @@ xtch::Error XtchBook::open(const char* path) {
   }
 
   error = loadPageTable();
-  if (error != xtch::Error::Ok) {
+  if (error != xtc::Error::Ok) {
     closeFile();
-    LOG_ERR("XTCH", "Page table: %s", xtch::errorName(error));
+    LOG_ERR("XTC", "Page table: %s", xtc::errorName(error));
     return error;
   }
 
   if (file.probeContiguous()) {
-    LOG_DBG("XTCH", "File is contiguous");
+    LOG_DBG("XTC", "File is contiguous");
   } else {
-    LOG_DBG("XTCH", "File is not contiguous");
+    LOG_DBG("XTC", "File is not contiguous");
   }
 
   opened = true;
-  LOG_INF("XTCH", "Opened %s (%u pages, %dx%d, title='%s') freeHeap=%u largestFreeBlock=%u", filepath,
+  LOG_INF("XTC", "Opened %s (%u pages, %dx%d, title='%s') freeHeap=%u largestFreeBlock=%u", filepath,
           header.pageCount, defaultWidth, defaultHeight, bookTitle,
           static_cast<unsigned>(ESP.getFreeHeap()),
           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
-  return xtch::Error::Ok;
+  return xtc::Error::Ok;
 }
 
-xtch::Error XtchBook::readHeader() {
-  uint8_t raw[sizeof(xtch::Header)];
+xtc::Error XtcBook::readHeader() {
+  uint8_t raw[sizeof(xtc::Header)];
   const size_t n = static_cast<size_t>(file.read(raw, sizeof(raw)));
   if (n != sizeof(raw)) {
-    LOG_ERR("XTCH", "Short header read (%u of %u)", static_cast<unsigned>(n), static_cast<unsigned>(sizeof(raw)));
-    return xtch::Error::ReadError;
+    LOG_ERR("XTC", "Short header read (%u of %u)", static_cast<unsigned>(n), static_cast<unsigned>(sizeof(raw)));
+    return xtc::Error::ReadError;
   }
   memcpy(&header, raw, sizeof(header));
 
-  if (header.magic != xtch::XTC_MAGIC) {
-    LOG_ERR("XTCH", "Bad magic 0x%08lX (need XTC)", static_cast<unsigned long>(header.magic));
-    return xtch::Error::InvalidMagic;
+  if (header.magic != xtc::XTC_MAGIC) {
+    LOG_ERR("XTC", "Bad magic 0x%08lX (need XTC)", static_cast<unsigned long>(header.magic));
+    return xtc::Error::InvalidMagic;
   }
 
   const bool validVersion =
       (header.versionMajor == 1 && header.versionMinor == 0) || (header.versionMajor == 0 && header.versionMinor == 1);
   if (!validVersion) {
-    LOG_ERR("XTCH", "Unsupported version %u.%u", header.versionMajor, header.versionMinor);
-    return xtch::Error::InvalidVersion;
+    LOG_ERR("XTC", "Unsupported version %u.%u", header.versionMajor, header.versionMinor);
+    return xtc::Error::InvalidVersion;
   }
   if (header.pageCount == 0) {
-    LOG_ERR("XTCH", "Header pageCount is 0");
-    return xtch::Error::CorruptedHeader;
+    LOG_ERR("XTC", "Header pageCount is 0");
+    return xtc::Error::CorruptedHeader;
   }
-  return xtch::Error::Ok;
+  return xtc::Error::Ok;
 }
 
-size_t XtchBook::decodedBitmapBytes(const uint16_t width, const uint16_t height) const {
+size_t XtcBook::decodedBitmapBytes(const uint16_t width, const uint16_t height) const {
   return ((static_cast<size_t>(width) + 7) / 8) * static_cast<size_t>(height);
 }
 
-xtch::Error XtchBook::readMetadata() {
+xtc::Error XtcBook::readMetadata() {
   const uint64_t metaBase = header.metadataOffset >= sizeof(header) ? header.metadataOffset : 0x38;
   char titleBuf[sizeof(bookTitle)] = {};
   if (!file.seek64(metaBase)) {
-    LOG_ERR("XTCH", "Seek title failed");
-    return xtch::Error::ReadError;
+    LOG_ERR("XTC", "Seek title failed");
+    return xtc::Error::ReadError;
   }
   if (file.read(titleBuf, sizeof(titleBuf) - 1) < 0) {
-    LOG_ERR("XTCH", "Read title failed");
-    return xtch::Error::ReadError;
+    LOG_ERR("XTC", "Read title failed");
+    return xtc::Error::ReadError;
   }
   snprintf(bookTitle, sizeof(bookTitle), "%s", titleBuf);
-  return xtch::Error::Ok;
+  return xtc::Error::Ok;
 }
 
-xtch::Error XtchBook::loadPageTable() {
+xtc::Error XtcBook::loadPageTable() {
   pageTableWindowStart = 0;
   pageTableWindowCount = 0;
   clusterLruCount = 0;
   const uint64_t fileSize = file.fileSize64();
   if (header.pageCount == 0 || header.pageTableOffset < sizeof(header) ||
-      header.pageTableOffset >= fileSize || fileSize - header.pageTableOffset < sizeof(xtch::PageTableEntry)) {
-    LOG_ERR("XTCH", "Page table missing (count=%u offset=%llu size=%llu)", header.pageCount,
+      header.pageTableOffset >= fileSize || fileSize - header.pageTableOffset < sizeof(xtc::PageTableEntry)) {
+    LOG_ERR("XTC", "Page table missing (count=%u offset=%llu size=%llu)", header.pageCount,
             static_cast<unsigned long long>(header.pageTableOffset), static_cast<unsigned long long>(fileSize));
-    return xtch::Error::CorruptedHeader;
+    return xtc::Error::CorruptedHeader;
   }
 
   // First row only: default pixel size. The window is left empty so the first
   // real lookup (often a resumed page, not 0) recenters around that page.
   if (!file.seek64(header.pageTableOffset)) {
-    LOG_ERR("XTCH", "Page table seek failed");
-    return xtch::Error::ReadError;
+    LOG_ERR("XTC", "Page table seek failed");
+    return xtc::Error::ReadError;
   }
-  xtch::PageTableEntry first{};
+  xtc::PageTableEntry first{};
   if (static_cast<size_t>(file.read(reinterpret_cast<uint8_t*>(&first), sizeof(first))) != sizeof(first)) {
-    LOG_ERR("XTCH", "First page table entry unreadable");
-    return xtch::Error::ReadError;
+    LOG_ERR("XTC", "First page table entry unreadable");
+    return xtc::Error::ReadError;
   }
   defaultWidth = first.width;
   defaultHeight = first.height;
-  return xtch::Error::Ok;
+  return xtc::Error::Ok;
 }
 
-bool XtchBook::ensurePageTableWindow(const uint32_t pageIndex) {
+bool XtcBook::ensurePageTableWindow(const uint32_t pageIndex) {
   if (pageTableWindowCount > 0 && pageIndex >= pageTableWindowStart &&
       pageIndex < pageTableWindowStart + pageTableWindowCount) {
     return true;
@@ -312,60 +311,60 @@ bool XtchBook::ensurePageTableWindow(const uint32_t pageIndex) {
   }
 
   const uint64_t offset =
-      header.pageTableOffset + static_cast<uint64_t>(start) * sizeof(xtch::PageTableEntry);
-  const size_t bytes = static_cast<size_t>(count) * sizeof(xtch::PageTableEntry);
+      header.pageTableOffset + static_cast<uint64_t>(start) * sizeof(xtc::PageTableEntry);
+  const size_t bytes = static_cast<size_t>(count) * sizeof(xtc::PageTableEntry);
   if (!file.seek64(offset) ||
       static_cast<size_t>(file.read(reinterpret_cast<uint8_t*>(pageTableWindow), bytes)) != bytes) {
     pageTableWindowCount = 0;
-    LOG_ERR("XTCH", "Page table window read failed (start=%lu count=%u)", static_cast<unsigned long>(start),
+    LOG_ERR("XTC", "Page table window read failed (start=%lu count=%u)", static_cast<unsigned long>(start),
             count);
     return false;
   }
   pageTableWindowStart = start;
   pageTableWindowCount = count;
-  LOG_DBG("XTCH", "Page table window [%lu, %lu)", static_cast<unsigned long>(start),
+  LOG_DBG("XTC", "Page table window [%lu, %lu)", static_cast<unsigned long>(start),
           static_cast<unsigned long>(start + count));
   return true;
 }
 
-xtch::Error XtchBook::readPageTableEntry(const uint32_t pageIndex, xtch::PageInfo& info) {
+xtc::Error XtcBook::readPageTableEntry(const uint32_t pageIndex, xtc::PageInfo& info) {
   if (pageIndex >= header.pageCount) {
-    return xtch::Error::PageOutOfRange;
+    return xtc::Error::PageOutOfRange;
   }
   if (header.pageTableOffset == 0) {
-    return xtch::Error::CorruptedHeader;
+    return xtc::Error::CorruptedHeader;
   }
   if (ensurePageTableWindow(pageIndex)) {
-    const xtch::PageTableEntry& entry = pageTableWindow[pageIndex - pageTableWindowStart];
+    const xtc::PageTableEntry& entry = pageTableWindow[pageIndex - pageTableWindowStart];
     info.offset = entry.dataOffset;
     info.size = entry.dataSize;
     info.width = entry.width;
     info.height = entry.height;
-    return xtch::Error::Ok;
+    return xtc::Error::Ok;
   }
   // Window refill failed; still try a single row so the page can load.
   if (!ensureOpen()) {
-    return xtch::Error::FileNotFound;
+    return xtc::Error::FileNotFound;
   }
   const uint64_t entryOffset =
-      header.pageTableOffset + static_cast<uint64_t>(pageIndex) * sizeof(xtch::PageTableEntry);
+      header.pageTableOffset + static_cast<uint64_t>(pageIndex) * sizeof(xtc::PageTableEntry);
   if (!file.seek64(entryOffset)) {
-    LOG_ERR("XTCH", "Page table entry %lu seek failed", static_cast<unsigned long>(pageIndex));
-    return xtch::Error::ReadError;
+    LOG_ERR("XTC", "Page table entry %lu seek failed", static_cast<unsigned long>(pageIndex));
+    return xtc::Error::ReadError;
   }
-  xtch::PageTableEntry entry{};
+  xtc::PageTableEntry entry{};
   if (static_cast<size_t>(file.read(reinterpret_cast<uint8_t*>(&entry), sizeof(entry))) != sizeof(entry)) {
-    LOG_ERR("XTCH", "Page table entry %lu unreadable", static_cast<unsigned long>(pageIndex));
-    return xtch::Error::ReadError;
+    LOG_ERR("XTC", "Page table entry %lu unreadable", static_cast<unsigned long>(pageIndex));
+    return xtc::Error::ReadError;
   }
   info.offset = entry.dataOffset;
   info.size = entry.dataSize;
   info.width = entry.width;
   info.height = entry.height;
-  return xtch::Error::Ok;
+  return xtc::Error::Ok;
 }
 
-uint32_t XtchBook::clusterLruLookup(const uint32_t pageIndex) {
+uint32_t XtcBook::clusterLruLookup(const uint32_t pageIndex) {
   for (uint8_t i = 0; i < clusterLruCount; ++i) {
     if (clusterLru[i].pageIndex != pageIndex) {
       continue;
@@ -381,7 +380,7 @@ uint32_t XtchBook::clusterLruLookup(const uint32_t pageIndex) {
   return 0;
 }
 
-void XtchBook::clusterLruRemember(const uint32_t pageIndex, const uint32_t cluster) {
+void XtcBook::clusterLruRemember(const uint32_t pageIndex, const uint32_t cluster) {
   if (cluster == 0) {
     return;
   }
@@ -412,38 +411,26 @@ void XtchBook::clusterLruRemember(const uint32_t pageIndex, const uint32_t clust
   }
 }
 
-xtch::Error XtchBook::loadPageData(const uint32_t pageIndex) {
+xtc::Error XtcBook::loadPageData(const uint32_t pageIndex, const xtc::PageInfo& page) {
   loadedPageIndex = 0xFFFFFFFFu;
-  const uint32_t tTable = millis();
-  xtch::PageInfo page{};
-  const xtch::Error tableErr = readPageTableEntry(pageIndex, page);
-  if (tableErr != xtch::Error::Ok) {
-    return tableErr;
-  }
-  const uint32_t tableMs = millis() - tTable;
   if (!ensureOpen()) {
-    return xtch::Error::FileNotFound;
+    return xtc::Error::FileNotFound;
   }
 
   const size_t bitmapSize = decodedBitmapBytes(page.width, page.height);
-  // Decoded size is always derived from width/height (never from what's on disk),
-  // so pageBuffer's layout/size is unaffected by whether the page is compressed.
-  const size_t totalDecoded = sizeof(xtch::PageHeader) + bitmapSize;
-  // page.size is the actual on-disk block length for this page (header + body);
-  // the body is raw bitplanes when uncompressed or a compressed blob otherwise.
   const size_t totalOnDisk = page.size;
 
-  if (totalOnDisk < sizeof(xtch::PageHeader)) {
-    LOG_ERR("XTCH", "Page %lu on-disk size %lu too small for header", static_cast<unsigned long>(pageIndex),
+  if (totalOnDisk < sizeof(xtc::PageHeader)) {
+    LOG_ERR("XTC", "Page %lu on-disk size %lu too small for header", static_cast<unsigned long>(pageIndex),
             static_cast<unsigned long>(totalOnDisk));
-    return xtch::Error::CorruptedHeader;
+    return xtc::Error::CorruptedHeader;
   }
 
-  if (!growBuffer(pageBuffer, pageBufferCapacity, totalDecoded)) {
-    LOG_ERR("XTCH", "Failed to allocate page buffer (%lu bytes): freeHeap=%u largestFreeBlock=%u",
-            static_cast<unsigned long>(totalDecoded), static_cast<unsigned>(ESP.getFreeHeap()),
+  if (!growBuffer(pageBuffer, pageBufferCapacity, bitmapSize)) {
+    LOG_ERR("XTC", "Failed to allocate page buffer (%lu bytes): freeHeap=%u largestFreeBlock=%u",
+            static_cast<unsigned long>(bitmapSize), static_cast<unsigned>(ESP.getFreeHeap()),
             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
-    return xtch::Error::OutOfMemory;
+    return xtc::Error::OutOfMemory;
   }
 
   const uint32_t tSeek = millis();
@@ -453,9 +440,9 @@ xtch::Error XtchBook::loadPageData(const uint32_t pageIndex) {
     file.setPos(page.offset, cachedCluster);
     clusterHit = true;
   } else if (!file.seek64(page.offset)) {
-    LOG_ERR("XTCH", "Seek page %lu offset %llu failed", static_cast<unsigned long>(pageIndex),
+    LOG_ERR("XTC", "Seek page %lu offset %llu failed", static_cast<unsigned long>(pageIndex),
             static_cast<unsigned long long>(page.offset));
-    return xtch::Error::ReadError;
+    return xtc::Error::ReadError;
   } else {
     uint64_t pos = 0;
     uint32_t cluster = 0;
@@ -465,88 +452,77 @@ xtch::Error XtchBook::loadPageData(const uint32_t pageIndex) {
   }
   const uint32_t seekMs = millis() - tSeek;
 
-  // Read the 22-byte page header first so uncompressed pages can stream the
-  // body straight into pageBuffer. Compressed pages inflate through a 4 KB
-  // window (puff_stream) instead of malloc'ing a second 20-30 KB rawBuffer —
-  // that second block is what OOMed after the framebuffer and page table had
-  // fragmented the heap, even when freeHeap still looked comfortable.
-  xtch::PageHeader pageHeader{};
+  xtc::PageHeader pageHeader{};
   if (static_cast<size_t>(file.read(reinterpret_cast<uint8_t*>(&pageHeader), sizeof(pageHeader))) !=
       sizeof(pageHeader)) {
-    LOG_ERR("XTCH", "Short page header read for page %lu", static_cast<unsigned long>(pageIndex));
-    return xtch::Error::ReadError;
+    LOG_ERR("XTC", "Short page header read for page %lu", static_cast<unsigned long>(pageIndex));
+    return xtc::Error::ReadError;
   }
-  if (pageHeader.magic != xtch::XTG_MAGIC) {
-    LOG_ERR("XTCH", "Bad page magic 0x%08lX (need XTG)", static_cast<unsigned long>(pageHeader.magic));
-    return xtch::Error::InvalidMagic;
+  if (pageHeader.magic != xtc::XTG_MAGIC) {
+    LOG_ERR("XTC", "Bad page magic 0x%08lX (need XTG)", static_cast<unsigned long>(pageHeader.magic));
+    return xtc::Error::InvalidMagic;
   }
   if (pageHeader.width != page.width || pageHeader.height != page.height) {
-    LOG_ERR("XTCH", "Page %lu size mismatch: header=%ux%u table=%ux%u", static_cast<unsigned long>(pageIndex),
+    LOG_ERR("XTC", "Page %lu size mismatch: header=%ux%u table=%ux%u", static_cast<unsigned long>(pageIndex),
             pageHeader.width, pageHeader.height, page.width, page.height);
-    return xtch::Error::CorruptedHeader;
+    return xtc::Error::CorruptedHeader;
   }
 
-  memcpy(pageBuffer, &pageHeader, sizeof(pageHeader));
-  uint8_t* decodedBody = pageBuffer + sizeof(xtch::PageHeader);
   const uint32_t hdrMs = millis() - tSeek - seekMs;
   const uint32_t tBody = millis();
 
   if (pageHeader.compression == 0) {
-    // Raw bitplanes stored as-is: body length must match the decoded size exactly.
-    if (pageHeader.dataSize != bitmapSize || totalOnDisk != totalDecoded) {
-      LOG_ERR("XTCH", "Unsupported page %lu encoding: compression=0 dataSize=%lu expected=%lu",
+    if (pageHeader.dataSize != bitmapSize || totalOnDisk != sizeof(xtc::PageHeader) + bitmapSize) {
+      LOG_ERR("XTC", "Unsupported page %lu encoding: compression=0 dataSize=%lu expected=%lu",
               static_cast<unsigned long>(pageIndex), static_cast<unsigned long>(pageHeader.dataSize),
               static_cast<unsigned long>(bitmapSize));
-      return xtch::Error::CorruptedHeader;
+      return xtc::Error::CorruptedHeader;
     }
-    if (static_cast<size_t>(file.read(decodedBody, bitmapSize)) != bitmapSize) {
-      LOG_ERR("XTCH", "Short page body read for page %lu", static_cast<unsigned long>(pageIndex));
-      return xtch::Error::ReadError;
+    if (static_cast<size_t>(file.read(pageBuffer, bitmapSize)) != bitmapSize) {
+      LOG_ERR("XTC", "Short page body read for page %lu", static_cast<unsigned long>(pageIndex));
+      return xtc::Error::ReadError;
     }
   } else if (pageHeader.compression == 1) {
-    // Raw-DEFLATE (no zlib/gzip wrapper): dataSize is the on-disk compressed body
-    // length; the decompressed length is always bitmapSize (derived from width/height).
     const size_t compressedSize = static_cast<size_t>(pageHeader.dataSize);
-    if (compressedSize != totalOnDisk - sizeof(xtch::PageHeader)) {
-      LOG_ERR("XTCH", "Page %lu compressed size mismatch: dataSize=%lu on-disk=%lu",
+    if (compressedSize != totalOnDisk - sizeof(xtc::PageHeader)) {
+      LOG_ERR("XTC", "Page %lu compressed size mismatch: dataSize=%lu on-disk=%lu",
               static_cast<unsigned long>(pageIndex), static_cast<unsigned long>(pageHeader.dataSize),
               static_cast<unsigned long>(totalOnDisk));
-      return xtch::Error::CorruptedHeader;
+      return xtc::Error::CorruptedHeader;
     }
     if (!inflateBuffer) {
       inflateBuffer = static_cast<uint8_t*>(malloc(kInflateChunk));
       if (!inflateBuffer) {
-        LOG_ERR("XTCH", "Failed to allocate inflate buffer");
-        return xtch::Error::OutOfMemory;
+        LOG_ERR("XTC", "Failed to allocate inflate buffer");
+        return xtc::Error::OutOfMemory;
       }
     }
     DeflateIn in{&file, compressedSize, false};
     unsigned long destLen = static_cast<unsigned long>(bitmapSize);
-    const int puffErr =
-        puff_stream(decodedBody, &destLen, refillDeflate, &in, inflateBuffer, kInflateChunk);
+    const int puffErr = puff_stream(pageBuffer, &destLen, refillDeflate, &in, inflateBuffer, kInflateChunk);
     if (puffErr != 0 || destLen != bitmapSize) {
-      LOG_ERR("XTCH", "Page %lu decompression failed: err=%d io=%d decoded=%lu expected=%lu remaining=%u",
+      LOG_ERR("XTC", "Page %lu decompression failed: err=%d io=%d decoded=%lu expected=%lu remaining=%u",
               static_cast<unsigned long>(pageIndex), puffErr, in.ioError ? 1 : 0, destLen,
               static_cast<unsigned long>(bitmapSize), static_cast<unsigned>(in.remaining));
-      return in.ioError ? xtch::Error::ReadError : xtch::Error::DecodeFailed;
+      return in.ioError ? xtc::Error::ReadError : xtc::Error::DecodeFailed;
     }
   } else {
-    LOG_ERR("XTCH", "Page %lu has unsupported compression id %u", static_cast<unsigned long>(pageIndex),
+    LOG_ERR("XTC", "Page %lu has unsupported compression id %u", static_cast<unsigned long>(pageIndex),
             pageHeader.compression);
-    return xtch::Error::CorruptedHeader;
+    return xtc::Error::CorruptedHeader;
   }
 
   loadedPageIndex = pageIndex;
-  LOG_INF("PERF", "load p=%lu comp=%u cluster=%d table=%lums seek=%lums hdr=%lums body=%lums disk=%lu dec=%lu",
+  LOG_INF("PERF", "load p=%lu comp=%u cluster=%d seek=%lums hdr=%lums body=%lums disk=%lu dec=%lu",
           static_cast<unsigned long>(pageIndex + 1), pageHeader.compression, clusterHit ? 1 : 0,
-          static_cast<unsigned long>(tableMs), static_cast<unsigned long>(seekMs), static_cast<unsigned long>(hdrMs),
+          static_cast<unsigned long>(seekMs), static_cast<unsigned long>(hdrMs),
           static_cast<unsigned long>(millis() - tBody), static_cast<unsigned long>(totalOnDisk),
-          static_cast<unsigned long>(totalDecoded));
-  return xtch::Error::Ok;
+          static_cast<unsigned long>(bitmapSize));
+  return xtc::Error::Ok;
 }
 
 // 96-byte entries at chapterOffset|padding<<32: 80-byte name, startPage, endPage, 12 reserved.
-void XtchBook::readChapters() {
+void XtcBook::readChapters() {
   chapters.clear();
   chaptersLoaded = true;
   chaptersBroken = false;
@@ -560,7 +536,7 @@ void XtchBook::readChapters() {
     return;
   }
   if (!ensureOpen()) {
-    LOG_ERR("XTCH", "Chapter table reopen failed");
+    LOG_ERR("XTC", "Chapter table reopen failed");
     chaptersAvailable = false;
     chaptersBroken = true;
     return;
@@ -568,7 +544,7 @@ void XtchBook::readChapters() {
   constexpr uint64_t kChapterEntrySize = 96;
   const uint64_t fileSize = file.fileSize64();
   if (chapterOffset < sizeof(header) || chapterOffset >= fileSize || chapterOffset + kChapterEntrySize > fileSize) {
-    LOG_ERR("XTCH", "Chapter table offset %llu outside file (%llu)", static_cast<unsigned long long>(chapterOffset),
+    LOG_ERR("XTC", "Chapter table offset %llu outside file (%llu)", static_cast<unsigned long long>(chapterOffset),
             static_cast<unsigned long long>(fileSize));
     chaptersAvailable = false;
     chaptersBroken = true;
@@ -586,7 +562,7 @@ void XtchBook::readChapters() {
     }
   }
   if (maxOffset <= chapterOffset || !file.seek64(chapterOffset)) {
-    LOG_ERR("XTCH", "Chapter table seek failed");
+    LOG_ERR("XTC", "Chapter table seek failed");
     chaptersAvailable = false;
     chaptersBroken = true;
     return;
@@ -596,7 +572,7 @@ void XtchBook::readChapters() {
   const uint64_t rawCount = (maxOffset - chapterOffset) / kChapterEntrySize;
   if (rawCount == 0 || rawCount > header.pageCount) {
     if (rawCount > header.pageCount) {
-      LOG_ERR("XTCH", "Chapter count %llu exceeds pageCount %u", static_cast<unsigned long long>(rawCount),
+      LOG_ERR("XTC", "Chapter count %llu exceeds pageCount %u", static_cast<unsigned long long>(rawCount),
               header.pageCount);
       chaptersBroken = true;
     }
@@ -605,7 +581,7 @@ void XtchBook::readChapters() {
   }
   const size_t chapterCount = rawCount > kMaxChapters ? kMaxChapters : static_cast<size_t>(rawCount);
   if (rawCount > kMaxChapters) {
-    LOG_INF("XTCH", "Capping chapters %llu -> %u", static_cast<unsigned long long>(rawCount),
+    LOG_INF("XTC", "Capping chapters %llu -> %u", static_cast<unsigned long long>(rawCount),
             static_cast<unsigned>(kMaxChapters));
   }
 
@@ -613,7 +589,7 @@ void XtchBook::readChapters() {
   uint8_t buf[kChapterEntrySize];
   for (size_t i = 0; i < chapterCount; ++i) {
     if (static_cast<size_t>(file.read(buf, sizeof(buf))) != sizeof(buf)) {
-      LOG_ERR("XTCH", "Short chapter read at %u of %u", static_cast<unsigned>(i), static_cast<unsigned>(chapterCount));
+      LOG_ERR("XTC", "Short chapter read at %u of %u", static_cast<unsigned>(i), static_cast<unsigned>(chapterCount));
       chaptersBroken = true;
       break;
     }
@@ -646,13 +622,13 @@ void XtchBook::readChapters() {
     if (startPage > endPage) {
       continue;
     }
-    chapters.push_back(xtch::ChapterInfo{std::move(name), startPage, endPage});
+    chapters.push_back(xtc::ChapterInfo{std::move(name), startPage, endPage});
   }
   chaptersAvailable = !chapters.empty();
-  LOG_DBG("XTCH", "Chapters: %u", static_cast<unsigned>(chapters.size()));
+  LOG_DBG("XTC", "Chapters: %u", static_cast<unsigned>(chapters.size()));
 }
 
-const std::vector<xtch::ChapterInfo>& XtchBook::getChapters() {
+const std::vector<xtc::ChapterInfo>& XtcBook::getChapters() {
   if (!chaptersLoaded) {
     readChapters();
   }
@@ -715,23 +691,65 @@ void blitXtgMasked(uint8_t* fb, const uint16_t stride, const int panelHeight, co
 }
 }  // namespace
 
-bool XtchBook::drawMonoPage(Gfx& gfx, const uint32_t pageIndex, const uint16_t pageWidth, const uint16_t pageHeight,
-                            const bool prefetched, const uint32_t tPage, int& pagesUntilFullRefresh,
-                            const int refreshFrequency) {
-  const uint8_t* src = pageBuffer + sizeof(xtch::PageHeader);
-  const int ox = (gfx.width() - static_cast<int>(pageWidth)) / 2;
-  const int oy = (gfx.height() - static_cast<int>(pageHeight)) / 2;
+bool XtcBook::drawPage(Gfx& gfx, const uint32_t pageIndex, int& pagesUntilFullRefresh, const int refreshFrequency) {
+  if (!opened) {
+    LOG_ERR("XTC", "drawPage but book is closed");
+    error = xtc::Error::FileNotFound;
+    return false;
+  }
+
+  auto fail = [this](const xtc::Error err) {
+    loadedPageIndex = 0xFFFFFFFFu;
+    closeFile();
+    error = err;
+    return false;
+  };
+
+  xtc::PageInfo page{};
+  const xtc::Error tableErr = readPageTableEntry(pageIndex, page);
+  if (tableErr != xtc::Error::Ok) {
+    LOG_ERR("XTC", "Page %lu %s", static_cast<unsigned long>(pageIndex), xtc::errorName(tableErr));
+    return fail(tableErr);
+  }
+  if (static_cast<int>(page.width) > gfx.width() || static_cast<int>(page.height) > gfx.height()) {
+    LOG_ERR("XTC", "Page %lu is %ux%u, screen %dx%d", static_cast<unsigned long>(pageIndex), page.width, page.height,
+            gfx.width(), gfx.height());
+    return fail(xtc::Error::TooLarge);
+  }
+  if (!ensureOpen()) {
+    LOG_ERR("XTC", "Reopen failed for page %lu", static_cast<unsigned long>(pageIndex));
+    return fail(xtc::Error::FileNotFound);
+  }
+
+  const bool prefetched = loadedPageIndex == pageIndex && pageBuffer != nullptr;
+  const uint32_t tPage = millis();
+
+  if (!prefetched) {
+    xtc::Error loadErr = loadPageData(pageIndex, page);
+    if (loadErr == xtc::Error::ReadError || loadErr == xtc::Error::FileNotFound) {
+      LOG_INF("XTC", "Retry page %lu after %s", static_cast<unsigned long>(pageIndex), xtc::errorName(loadErr));
+      closeFile();
+      clusterLruCount = 0;
+      loadErr = loadPageData(pageIndex, page);
+    }
+    if (loadErr != xtc::Error::Ok) {
+      return fail(loadErr);
+    }
+  }
+
+  const int ox = (gfx.width() - static_cast<int>(page.width)) / 2;
+  const int oy = (gfx.height() - static_cast<int>(page.height)) / 2;
   uint8_t* fb = gfx.frameBuffer();
-  const bool fullFrame = fb != nullptr && ox == 0 && oy == 0 && static_cast<int>(pageWidth) == gfx.width() &&
-                         static_cast<int>(pageHeight) == gfx.height() && (pageWidth % 8) == 0 &&
-                         (pageHeight % 8) == 0 && gfx.stride() == static_cast<uint16_t>(pageHeight / 8);
+  const bool fullFrame = fb != nullptr && ox == 0 && oy == 0 && static_cast<int>(page.width) == gfx.width() &&
+                         static_cast<int>(page.height) == gfx.height() && (page.width % 8) == 0 &&
+                         (page.height % 8) == 0 && gfx.stride() == static_cast<uint16_t>(page.height / 8);
 
   const uint32_t tBlit = millis();
   if (fullFrame) {
-    blitXtgFullFrame(fb, src, pageWidth, pageHeight, gfx.stride());
+    blitXtgFullFrame(fb, pageBuffer, page.width, page.height, gfx.stride());
   } else {
     gfx.clear(false);
-    blitXtgMasked(fb, gfx.stride(), gfx.fbHeight(), src, pageWidth, pageHeight, ox, oy);
+    blitXtgMasked(fb, gfx.stride(), gfx.fbHeight(), pageBuffer, page.width, page.height, ox, oy);
   }
   const unsigned long blitMs = static_cast<unsigned long>(millis() - tBlit);
 
@@ -745,70 +763,14 @@ bool XtchBook::drawMonoPage(Gfx& gfx, const uint32_t pageIndex, const uint16_t p
     --pagesUntilFullRefresh;
   }
 
-  error = xtch::Error::Ok;
+  error = xtc::Error::Ok;
   LOG_INF("PERF", "page %lu/%u bw %s hit=%d full=%d mhz=%u blit=%lums total=%lums",
           static_cast<unsigned long>(pageIndex + 1), header.pageCount, mode, prefetched ? 1 : 0, fullFrame ? 1 : 0,
           static_cast<unsigned>(getCpuFrequencyMhz()), blitMs, static_cast<unsigned long>(millis() - tPage));
   return true;
 }
 
-bool XtchBook::drawPage(Gfx& gfx, const uint32_t pageIndex, int& pagesUntilFullRefresh, const int refreshFrequency) {
-  if (!opened) {
-    LOG_ERR("XTCH", "drawPage but book is closed");
-    error = xtch::Error::FileNotFound;
-    return false;
-  }
-
-  auto fail = [this](const xtch::Error err) {
-    loadedPageIndex = 0xFFFFFFFFu;
-    closeFile();
-    error = err;
-    return false;
-  };
-
-  xtch::PageInfo page{};
-  const xtch::Error tableErr = readPageTableEntry(pageIndex, page);
-  if (tableErr != xtch::Error::Ok) {
-    LOG_ERR("XTCH", "Page %lu %s", static_cast<unsigned long>(pageIndex), xtch::errorName(tableErr));
-    return fail(tableErr);
-  }
-  if (static_cast<int>(page.width) > gfx.width() || static_cast<int>(page.height) > gfx.height()) {
-    LOG_ERR("XTCH", "Page %lu is %ux%u, screen %dx%d", static_cast<unsigned long>(pageIndex), page.width, page.height,
-            gfx.width(), gfx.height());
-    return fail(xtch::Error::TooLarge);
-  }
-  if (!ensureOpen()) {
-    LOG_ERR("XTCH", "Reopen failed for page %lu", static_cast<unsigned long>(pageIndex));
-    return fail(xtch::Error::FileNotFound);
-  }
-
-  const uint16_t pageWidth = page.width;
-  const uint16_t pageHeight = page.height;
-  const bool prefetched = loadedPageIndex == pageIndex && pageBuffer != nullptr;
-
-  const uint32_t tPage = millis();
-
-  if (!prefetched) {
-    xtch::Error loadErr = loadPageData(pageIndex);
-    // One reopen. A wedged file handle or a stale FAT cluster otherwise fails
-    // the same way on the next attempt, and the cluster cache is what setPos
-    // would reuse.
-    if (loadErr == xtch::Error::ReadError || loadErr == xtch::Error::FileNotFound) {
-      LOG_INF("XTCH", "Retry page %lu after %s", static_cast<unsigned long>(pageIndex), xtch::errorName(loadErr));
-      closeFile();
-      clusterLruCount = 0;
-      loadErr = loadPageData(pageIndex);
-    }
-    if (loadErr != xtch::Error::Ok) {
-      return fail(loadErr);
-    }
-  }
-
-  return drawMonoPage(gfx, pageIndex, pageWidth, pageHeight, prefetched, tPage, pagesUntilFullRefresh,
-                      refreshFrequency);
-}
-
-void XtchBook::prefetchForward(const uint32_t fromPageIndex, const int maxWidth, const int maxHeight) {
+void XtcBook::prefetchForward(const uint32_t fromPageIndex, const int maxWidth, const int maxHeight) {
   if (!opened || fromPageIndex == UINT32_MAX || fromPageIndex + 1 >= header.pageCount) {
     return;
   }
@@ -816,19 +778,18 @@ void XtchBook::prefetchForward(const uint32_t fromPageIndex, const int maxWidth,
   if (loadedPageIndex == nextPage && pageBuffer != nullptr) {
     return;
   }
-  if (maxWidth > 0 && maxHeight > 0) {
-    xtch::PageInfo nextInfo{};
-    if (readPageTableEntry(nextPage, nextInfo) != xtch::Error::Ok ||
-        static_cast<int>(nextInfo.width) > maxWidth || static_cast<int>(nextInfo.height) > maxHeight) {
-      return;
-    }
+  xtc::PageInfo nextInfo{};
+  if (readPageTableEntry(nextPage, nextInfo) != xtc::Error::Ok) {
+    return;
   }
-  const xtch::Error err = loadPageData(nextPage);
-  if (err != xtch::Error::Ok) {
-    LOG_DBG("XTCH", "Prefetch page %lu failed: %s", static_cast<unsigned long>(nextPage), xtch::errorName(err));
-    // Drop a handle that died mid-read so the next draw opens clean. The draw
-    // path retries once; doing it here as well would read the page four times.
-    if (err == xtch::Error::ReadError || err == xtch::Error::FileNotFound) {
+  if (maxWidth > 0 && maxHeight > 0 &&
+      (static_cast<int>(nextInfo.width) > maxWidth || static_cast<int>(nextInfo.height) > maxHeight)) {
+    return;
+  }
+  const xtc::Error err = loadPageData(nextPage, nextInfo);
+  if (err != xtc::Error::Ok) {
+    LOG_DBG("XTC", "Prefetch page %lu failed: %s", static_cast<unsigned long>(nextPage), xtc::errorName(err));
+    if (err == xtc::Error::ReadError || err == xtc::Error::FileNotFound) {
       closeFile();
     }
   }

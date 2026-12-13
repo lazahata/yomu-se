@@ -1,12 +1,12 @@
-#include "MessageScreen.h"
+#include "screens/MessageScreen.h"
 
 #include <Gfx.h>
 #include <esp_system.h>
 
 #include <cstdio>
 
-#include "core/SdLog.h"
-#include "core/fontIds.h"
+#include "app/SdLog.h"
+#include "ui/fontIds.h"
 
 MessageScreen::MessageScreen(Gfx& gfx, MappedInput& input, const char* message, const bool rebootOnDismiss)
     : Screen("Message", gfx, input), rebootOnDismiss(rebootOnDismiss) {

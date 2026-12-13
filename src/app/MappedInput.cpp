@@ -1,11 +1,11 @@
-#include "core/MappedInput.h"
+#include "app/MappedInput.h"
 
 #include <HalDisplay.h>
 #include <HalTiltSensor.h>
 
-#include "core/Power.h"
-#include "core/ScreenManager.h"
-#include "core/Settings.h"
+#include "app/Power.h"
+#include "app/Settings.h"
+#include "ui/ScreenManager.h"
 
 uint16_t MappedInput::pendingUpTaps = 0;
 uint16_t MappedInput::pendingDownTaps = 0;

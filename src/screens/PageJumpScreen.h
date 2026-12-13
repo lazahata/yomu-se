@@ -1,30 +1,32 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
-#include "core/Screen.h"
+#include "ui/Screen.h"
+#include "ui/UiWidgets.h"
 
-class ReaderScreen;
-
-// Numeric keypad for typing a page number to jump to. Pushed from
-// ChapterSelectionScreen's "Go to page" row. Confirm on the checkmark key
-// commits (clamped to [1, pageCount]); Back cancels without changing anything.
+// Numeric keypad for typing a page number to jump to. Confirm on Go commits
+// (clamped to [1, pageCount]); Back cancels without changing anything.
 class PageJumpScreen final : public Screen {
-  ReaderScreen& reader;
-  uint32_t currentPage;
-  uint16_t pageCount;
-  std::string digits;
-  size_t maxDigits;
-
-  int selRow = 0;
-  int selCol = 0;
-
-  int rowLength(int row) const;
-  void activateKey();
-
  public:
-  PageJumpScreen(Gfx& gfx, MappedInput& input, ReaderScreen& reader, uint32_t currentPage, uint16_t pageCount);
+  using OnJump = std::function<void(uint32_t)>;
+
+  PageJumpScreen(Gfx& gfx, MappedInput& input, uint32_t currentPage, uint16_t pageCount, int popOnConfirm,
+                 OnJump onJump);
   void loop() override;
   void render() override;
+
+ private:
+  uint32_t currentPage;
+  uint16_t pageCount;
+  int popOnConfirm;
+  OnJump onJump;
+  std::string digits;
+  size_t maxDigits;
+  ui::GridCursor cursor{0, 0};
+
+  static int rowLength(int row);
+  void activateKey();
 };

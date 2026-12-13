@@ -6,7 +6,6 @@
 #include <esp_sleep.h>
 #include <esp_system.h>
 
-#include "HalGPIO.h"
 #include "X3I2c.h"
 #include "X3Pins.h"
 
@@ -27,6 +26,8 @@ void holdPinLevel(const int8_t pin, const uint8_t level) {
 }  // namespace
 
 void HalPowerManager::begin() { normalFreq = getCpuFrequencyMhz(); }
+
+void HalPowerManager::latchPowerRail() const { holdPinLevel(x3::kSdPowerPin, HIGH); }
 
 void HalPowerManager::setPowerSaving(bool enabled) {
   if (normalFreq <= 0) {
@@ -53,7 +54,7 @@ void HalPowerManager::setPowerSaving(bool enabled) {
   }
 }
 
-void HalPowerManager::startDeepSleep(HalGPIO& /*gpio*/) const {
+void HalPowerManager::startDeepSleep() const {
 #ifdef ENABLE_SERIAL_LOG
   logSerial.end();
 #endif

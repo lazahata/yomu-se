@@ -119,17 +119,9 @@ void Gfx::fillRect(int x, int y, int w, int h, const bool black) {
   }
 }
 
-void Gfx::drawText(const int fontId, const int x, const int y, const char* text, const bool black) {
-  if (!text || *text == '\0') {
-    return;
-  }
-  const EpdFont* primary = font(fontId);
-  if (!primary) {
-    LOG_ERR("GFX", "Font %d missing", fontId);
-    return;
-  }
-  const int yPos = y + primary->data->ascender;
-  int cursorX = x;
+template <typename Fn>
+void Gfx::forEachGlyph(const int fontId, const EpdFont* primary, const char* text, Fn&& fn) const {
+  int cursorX = 0;
   int32_t prevAdvanceFP = 0;
   uint32_t prevCp = 0;
   const EpdFont* prevFace = nullptr;
@@ -148,25 +140,26 @@ void Gfx::drawText(const int fontId, const int x, const int y, const char* text,
     const EpdGlyph* glyph = face ? face->getGlyph(cp) : nullptr;
     prevAdvanceFP = glyph ? glyph->advanceX : 0;
     if (glyph) {
-      blitGlyph(face->data, glyph, cursorX + glyph->left, yPos - glyph->top, black);
+      fn(face->data, glyph, cursorX);
     }
     prevCp = cp;
     prevFace = face;
   }
 }
 
-int Gfx::drawCodepoint(const int fontId, const int x, const int y, const uint32_t cp, const bool black) {
+void Gfx::drawText(const int fontId, const int x, const int y, const char* text, const bool black) {
+  if (!text || *text == '\0') {
+    return;
+  }
   const EpdFont* primary = font(fontId);
-  const EpdFont* face = faceFor(fontId, cp);
-  if (!primary || !face || !face->hasCodepoint(cp)) {
-    return 0;
+  if (!primary) {
+    LOG_ERR("GFX", "Font %d missing", fontId);
+    return;
   }
-  const EpdGlyph* glyph = face->getGlyph(cp);
-  if (!glyph) {
-    return 0;
-  }
-  blitGlyph(face->data, glyph, x + glyph->left, y + primary->data->ascender - glyph->top, black);
-  return fp4::toPixel(glyph->advanceX);
+  const int yPos = y + primary->data->ascender;
+  forEachGlyph(fontId, primary, text, [&](const EpdFontData* data, const EpdGlyph* glyph, const int cursorX) {
+    blitGlyph(data, glyph, x + cursorX + glyph->left, yPos - glyph->top, black);
+  });
 }
 
 void Gfx::drawCenteredText(const int fontId, const int y, const char* text, const bool black) {
@@ -182,41 +175,18 @@ int Gfx::textWidth(const int fontId, const char* text) const {
   int minX = 0;
   int maxX = 0;
   bool any = false;
-  int lastBaseX = 0;
-  int32_t prevAdvanceFP = 0;
-  uint32_t prevCp = 0;
-  const EpdFont* prevFace = nullptr;
-  const char* cursor = text;
-  uint32_t cp = 0;
-  while ((cp = utf8NextCodepoint(reinterpret_cast<const uint8_t**>(&cursor)))) {
-    if (utf8IsCombiningMark(cp)) {
-      continue;
-    }
-    cp = primary->applyLigatures(cp, cursor);
-    const EpdFont* face = faceFor(fontId, cp);
-    if (prevCp != 0) {
-      const int8_t kern = (face == prevFace && face) ? face->getKerning(prevCp, cp) : 0;
-      lastBaseX += fp4::toPixel(prevAdvanceFP + kern);
-    }
-    const EpdGlyph* glyph = face ? face->getGlyph(cp) : nullptr;
-    if (glyph) {
-      const int gx0 = lastBaseX + glyph->left;
-      const int gx1 = gx0 + glyph->width;
-      if (!any) {
-        minX = gx0;
-        maxX = gx1;
-        any = true;
-      } else {
-        if (gx0 < minX) minX = gx0;
-        if (gx1 > maxX) maxX = gx1;
-      }
-      prevAdvanceFP = glyph->advanceX;
+  forEachGlyph(fontId, primary, text, [&](const EpdFontData*, const EpdGlyph* glyph, const int cursorX) {
+    const int gx0 = cursorX + glyph->left;
+    const int gx1 = gx0 + glyph->width;
+    if (!any) {
+      minX = gx0;
+      maxX = gx1;
+      any = true;
     } else {
-      prevAdvanceFP = 0;
+      if (gx0 < minX) minX = gx0;
+      if (gx1 > maxX) maxX = gx1;
     }
-    prevCp = cp;
-    prevFace = face;
-  }
+  });
   return any ? maxX - minX : 0;
 }
 

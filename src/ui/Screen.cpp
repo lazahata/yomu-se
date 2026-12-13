@@ -1,10 +1,10 @@
-#include "core/Screen.h"
+#include "ui/Screen.h"
 
 #include <Gfx.h>
 #include <Logging.h>
 
-#include "core/ScreenManager.h"
-#include "core/fontIds.h"
+#include "ui/ScreenManager.h"
+#include "ui/fontIds.h"
 
 void Screen::onEnter() {
   LOG_DBG("SCR", "Enter %s", name);
@@ -36,8 +36,3 @@ void Screen::requestUpdate() { screenManager.requestUpdate(); }
 void Screen::finish(const int levels) { screenManager.pop(levels); }
 void Screen::push(std::unique_ptr<Screen> screen) { screenManager.push(std::move(screen)); }
 void Screen::goHome() { screenManager.goHome(); }
-bool Screen::goToReader(const char* path) { return screenManager.goToReader(path); }
-bool Screen::goToBrowser() { return screenManager.goToBrowser(); }
-bool Screen::goToSettings() { return screenManager.goToSettings(); }
-bool Screen::goToFirmwareUpdate(const bool recovery) { return screenManager.goToFirmwareUpdate(recovery); }
-bool Screen::goToWifiFileTransfer() { return screenManager.goToWifiFileTransfer(); }

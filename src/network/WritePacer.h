@@ -33,8 +33,9 @@ class WritePacer {
 
   bool needsRecovery() const { return recoveryPending; }
   bool needsClockChange() const;
+  bool needsRemount() const { return recoveryPending || needsClockChange(); }
   bool needsSave() const { return savePending; }
-  bool needsBusAction() const { return recoveryPending || needsClockChange() || savePending; }
+  bool needsBusAction() const { return needsRemount() || savePending; }
 
   // Inter-chunk pause to send in the HTTP reply. Adds a brief window when a
   // clock remount is about to run after the reply is sent.

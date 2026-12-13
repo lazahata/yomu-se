@@ -1,17 +1,15 @@
-#include "LanguageScreen.h"
+#include "screens/LanguageScreen.h"
 
 #include <Gfx.h>
 #include <Logging.h>
 
-#include "core/Settings.h"
-#include "core/UiList.h"
-#include "core/UiText.h"
-#include "core/fontIds.h"
+#include "app/Settings.h"
+#include "ui/UiText.h"
+#include "ui/UiWidgets.h"
+#include "ui/fontIds.h"
 
 namespace {
-constexpr int kCount = 3;
 constexpr const char* kTitle = "Language / 言語 / 语言";
-constexpr const char* kNames[kCount] = {"English", "日本語", "中文"};
 }  // namespace
 
 LanguageScreen::LanguageScreen(Gfx& gfx, MappedInput& input, const bool required)
@@ -26,7 +24,7 @@ void LanguageScreen::loop() {
     finish();
     return;
   }
-  if (ui::applyDelta(index, input.consumeNavigationDelta(), kCount)) {
+  if (ui::applyDelta(index, input.consumeNavigationDelta(), uiText::kLanguageCount)) {
     requestUpdate();
   } else if (input.wasReleased(MappedInput::Button::Confirm)) {
     settings.language = static_cast<uint8_t>(index);
@@ -42,11 +40,7 @@ void LanguageScreen::loop() {
 
 void LanguageScreen::render() {
   gfx.clear(false);
-  gfx.drawCenteredText(FONT_UI_BOLD, 8, kTitle);
-  const int rowH = gfx.lineHeight(FONT_UI) + 10;
-  const int startY = 120;
-  for (int i = 0; i < kCount; ++i) {
-    ui::drawMenuRow(gfx, startY + i * rowH, rowH, kNames[i], i == index);
-  }
+  gfx.drawCenteredText(FONT_UI_BOLD, ui::kHeaderY, kTitle);
+  ui::drawMenu(gfx, 120, uiText::kLanguageNames, uiText::kLanguageCount, index);
   presentUi();
 }

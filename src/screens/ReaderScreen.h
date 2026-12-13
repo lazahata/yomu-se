@@ -1,12 +1,12 @@
 #pragma once
 
-#include <Xtch.h>
+#include <Xtc.h>
 
-#include "core/Screen.h"
+#include "ui/Screen.h"
 
 class ReaderScreen final : public Screen {
   char bookPath[512]{};
-  XtchBook xtch;
+  XtcBook book;
   uint32_t page = 0;
   int pagesUntilFull = 0;
   bool loaded = false;
@@ -15,8 +15,6 @@ class ReaderScreen final : public Screen {
   bool memFailed = false;
 
   bool tryOpen();
-  void loadProgress();
-  void saveProgress() const;
   void showStatus(const char* title, const char* detail = nullptr, const char* hint = nullptr);
   void showPageError();
 

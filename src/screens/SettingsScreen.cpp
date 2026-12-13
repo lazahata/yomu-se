@@ -1,4 +1,4 @@
-#include "SettingsScreen.h"
+#include "screens/SettingsScreen.h"
 
 #include <Gfx.h>
 #include <HalDisplay.h>
@@ -7,106 +7,66 @@
 
 #include <cstdio>
 
-#include <Memory.h>
-
-#include "core/Settings.h"
-#include "core/UiList.h"
-#include "core/UiText.h"
-#include "core/fontIds.h"
+#include "app/Settings.h"
+#include "app/Version.h"
 #include "screens/LanguageScreen.h"
-
-#ifndef YOMU_VERSION
-#define YOMU_VERSION "dev"
-#endif
+#include "ui/ScreenManager.h"
+#include "ui/UiText.h"
+#include "ui/UiWidgets.h"
+#include "ui/fontIds.h"
 
 namespace {
-// Tilt page-turn requires the QMI8658 IMU to have probed cleanly.
-bool hasTilt() { return halTiltSensor.isAvailable(); }
-constexpr int kLanguage = 0;
-constexpr int kSleep = 1;
-constexpr int kRefresh = 2;
-constexpr int kNight = 3;
-int itemCount() { return hasTilt() ? 7 : 5; }
-int tiltIndex() { return 4; }
-int gyroIndex() { return 5; }
-int firmwareIndex() { return hasTilt() ? 6 : 4; }
+enum class SettingItem : uint8_t { Language, Sleep, Refresh, Night, Tilt, GyroAutoOff, Firmware };
 
-void formatTrueSleep(char* out, size_t outSize) {
-  if (settings.trueSleepMinutes == Settings::kSleepNone) {
-    snprintf(out, outSize, "%s", uiText::powerOffNone);
-  } else {
-    snprintf(out, outSize, uiText::powerOffMin, settings.trueSleepMinutes);
+int buildItems(SettingItem out[7]) {
+  int n = 0;
+  out[n++] = SettingItem::Language;
+  out[n++] = SettingItem::Sleep;
+  out[n++] = SettingItem::Refresh;
+  out[n++] = SettingItem::Night;
+  if (halTiltSensor.isAvailable()) {
+    out[n++] = SettingItem::Tilt;
+    out[n++] = SettingItem::GyroAutoOff;
   }
+  out[n++] = SettingItem::Firmware;
+  return n;
 }
 
-void formatGyroAutoOff(char* out, size_t outSize) {
-  if (settings.gyroAutoOffSeconds == 0) {
-    snprintf(out, outSize, "%s", uiText::gyroAutoOffNone);
-  } else {
-    snprintf(out, outSize, uiText::gyroAutoOffSec, settings.gyroAutoOffSeconds);
-  }
-}
-
-void bumpGyroAutoOff() {
-  switch (settings.gyroAutoOffSeconds) {
-    case 0:
-      settings.gyroAutoOffSeconds = 30;
+void formatItem(const SettingItem item, char* out, const size_t outSize) {
+  const auto& t = uiText::tr();
+  switch (item) {
+    case SettingItem::Language:
+      snprintf(out, outSize, t.language, t.languageName);
       break;
-    case 30:
-      settings.gyroAutoOffSeconds = 45;
+    case SettingItem::Sleep:
+      if (settings.trueSleepMinutes == Settings::kSleepNone) {
+        snprintf(out, outSize, "%s", t.powerOffNone);
+      } else {
+        snprintf(out, outSize, t.powerOffMin, settings.trueSleepMinutes);
+      }
       break;
-    case 45:
-      settings.gyroAutoOffSeconds = 60;
+    case SettingItem::Refresh:
+      if (settings.refreshEveryNPages == 1) {
+        snprintf(out, outSize, "%s", t.refreshEveryPage);
+      } else {
+        snprintf(out, outSize, t.refreshEveryN, settings.refreshEveryNPages);
+      }
       break;
-    default:
-      settings.gyroAutoOffSeconds = 0;
+    case SettingItem::Night:
+      snprintf(out, outSize, t.nightMode, settings.nightMode ? t.on : t.off);
       break;
-  }
-}
-
-void bumpTrueSleep() {
-  switch (settings.trueSleepMinutes) {
-    case Settings::kSleepNone:
-      settings.trueSleepMinutes = Settings::kSleep5Min;
+    case SettingItem::Tilt:
+      snprintf(out, outSize, t.tiltPageTurn, settings.tiltPageTurn ? t.on : t.off);
       break;
-    case Settings::kSleep5Min:
-      settings.trueSleepMinutes = Settings::kSleep10Min;
+    case SettingItem::GyroAutoOff:
+      if (settings.gyroAutoOffSeconds == 0) {
+        snprintf(out, outSize, "%s", t.gyroAutoOffNone);
+      } else {
+        snprintf(out, outSize, t.gyroAutoOffSec, settings.gyroAutoOffSeconds);
+      }
       break;
-    case Settings::kSleep10Min:
-      settings.trueSleepMinutes = Settings::kSleep15Min;
-      break;
-    default:
-      settings.trueSleepMinutes = Settings::kSleepNone;
-      break;
-  }
-}
-
-char refreshBuf[48];
-
-const char* refreshLabel() {
-  if (settings.refreshEveryNPages == 1) {
-    return uiText::refreshEveryPage;
-  }
-  snprintf(refreshBuf, sizeof(refreshBuf), uiText::refreshEveryN, settings.refreshEveryNPages);
-  return refreshBuf;
-}
-
-void bumpRefresh() {
-  switch (settings.refreshEveryNPages) {
-    case 1:
-      settings.refreshEveryNPages = 5;
-      break;
-    case 5:
-      settings.refreshEveryNPages = 10;
-      break;
-    case 10:
-      settings.refreshEveryNPages = 15;
-      break;
-    case 15:
-      settings.refreshEveryNPages = 20;
-      break;
-    default:
-      settings.refreshEveryNPages = 1;
+    case SettingItem::Firmware:
+      snprintf(out, outSize, "%s", t.updateFirmware);
       break;
   }
 }
@@ -119,13 +79,12 @@ bool SettingsScreen::persist() {
     notice = nullptr;
     return true;
   }
-  setNotice(uiText::writeFailed);
+  setNotice(uiText::tr().writeFailed);
   return false;
 }
 
 void SettingsScreen::loop() {
   if (input.wasReleased(MappedInput::Button::Back)) {
-    // Only write when a setting actually changed (or an earlier save failed).
     if (!dirty || saveWarned || persist()) {
       finish();
       return;
@@ -136,99 +95,85 @@ void SettingsScreen::loop() {
   if (ui::statusMinuteChanged(shownMinute)) {
     requestUpdate();
   }
-  if (ui::applyDelta(index, input.consumeNavigationDelta(), itemCount())) {
+
+  SettingItem items[7];
+  const int count = buildItems(items);
+  if (ui::applyDelta(index, input.consumeNavigationDelta(), count)) {
     requestUpdate();
-  } else if (input.wasReleased(MappedInput::Button::Confirm)) {
-    if (index == kLanguage) {
-      auto screen = makeUniqueNoThrow<LanguageScreen>(gfx, input, false);
-      if (!screen) {
-        LOG_ERR("SET", "OOM: language");
-        setNotice(uiText::outOfMemory);
-        return;
+    return;
+  }
+  if (!input.wasReleased(MappedInput::Button::Confirm)) {
+    return;
+  }
+
+  switch (items[index]) {
+    case SettingItem::Language:
+      if (pushNew<LanguageScreen>("language", false)) {
+        saveWarned = false;
       }
-      notice = nullptr;
-      saveWarned = false;
-      push(std::move(screen));
       return;
-    } else if (index == kSleep) {
-      bumpTrueSleep();
+    case SettingItem::Sleep:
+      settings.trueSleepMinutes = Settings::nextOption(settings.trueSleepMinutes, Settings::kTrueSleepOptions);
       dirty = true;
-      char sleepLog[48];
-      formatTrueSleep(sleepLog, sizeof(sleepLog));
-      LOG_INF("SET", "%s", sleepLog);
-    } else if (index == kRefresh) {
-      bumpRefresh();
+      LOG_INF("SET", "Power off %u min", settings.trueSleepMinutes);
+      break;
+    case SettingItem::Refresh:
+      settings.refreshEveryNPages = Settings::nextOption(settings.refreshEveryNPages, Settings::kRefreshOptions);
       dirty = true;
-      LOG_INF("SET", "%s", refreshLabel());
-    } else if (index == kNight) {
+      LOG_INF("SET", "Refresh every %u pages", settings.refreshEveryNPages);
+      break;
+    case SettingItem::Night:
       settings.nightMode = settings.nightMode ? 0 : 1;
       dirty = true;
       display.setInverted(settings.nightMode != 0);
       LOG_INF("SET", "Night mode %s", settings.nightMode ? "on" : "off");
-    } else if (hasTilt() && index == tiltIndex()) {
+      break;
+    case SettingItem::Tilt:
       settings.tiltPageTurn = settings.tiltPageTurn ? 0 : 1;
       dirty = true;
       LOG_INF("SET", "Tilt page turn %s", settings.tiltPageTurn ? "on" : "off");
-    } else if (hasTilt() && index == gyroIndex()) {
-      bumpGyroAutoOff();
+      break;
+    case SettingItem::GyroAutoOff:
+      settings.gyroAutoOffSeconds = Settings::nextOption(settings.gyroAutoOffSeconds, Settings::kGyroAutoOffOptions);
       dirty = true;
       LOG_INF("SET", "Gyro auto-off %u sec", settings.gyroAutoOffSeconds);
-    } else if (index == firmwareIndex()) {
+      break;
+    case SettingItem::Firmware:
       if (dirty && !persist()) {
         saveWarned = true;
         return;
       }
-      if (!goToFirmwareUpdate()) {
-        setNotice(uiText::outOfMemory);
+      if (!screenManager.goToFirmwareUpdate()) {
+        setNotice(uiText::tr().outOfMemory);
       }
       return;
-    }
-    if (!persist()) {
-      saveWarned = true;
-      return;
-    }
-    requestUpdate();
   }
+  if (!persist()) {
+    saveWarned = true;
+    return;
+  }
+  requestUpdate();
 }
 
 void SettingsScreen::render() {
   gfx.clear(false);
   ui::drawStatusBar(gfx, shownMinute);
 
-  char lang[48];
-  char deep[48];
-  char night[48];
-  char tilt[48];
-  char gyro[48];
-  snprintf(lang, sizeof(lang), uiText::language, uiText::languageName);
-  formatTrueSleep(deep, sizeof(deep));
-  snprintf(night, sizeof(night), uiText::nightMode, settings.nightMode ? uiText::on : uiText::off);
-  snprintf(tilt, sizeof(tilt), uiText::tiltPageTurn, settings.tiltPageTurn ? uiText::on : uiText::off);
-  formatGyroAutoOff(gyro, sizeof(gyro));
-
+  SettingItem items[7];
+  const int count = buildItems(items);
+  char bufs[7][48];
   const char* labels[7];
-  labels[0] = lang;
-  labels[1] = deep;
-  labels[2] = refreshLabel();
-  labels[3] = night;
-  if (hasTilt()) {
-    labels[4] = tilt;
-    labels[5] = gyro;
-    labels[6] = uiText::updateFirmware;
-  } else {
-    labels[4] = uiText::updateFirmware;
+  for (int i = 0; i < count; ++i) {
+    formatItem(items[i], bufs[i], sizeof(bufs[i]));
+    labels[i] = bufs[i];
   }
 
-  const int rowH = gfx.lineHeight(FONT_UI) + 10;
-  const int startY = 90;
-  for (int i = 0; i < itemCount(); ++i) {
-    ui::drawMenuRow(gfx, startY + i * rowH, rowH, labels[i], i == index);
-  }
+  ui::drawMenu(gfx, 90, labels, count, index);
 
   if (notice) {
-    drawNotice(gfx.height() - 40);
+    drawNotice(gfx.height() - ui::kFooterOffset);
   } else {
-    gfx.drawCenteredText(FONT_UI, gfx.height() - 40, "yomu " YOMU_VERSION);
+    gfx.drawCenteredText(FONT_UI, gfx.height() - ui::kFooterOffset, "yomu " YOMU_VERSION);
   }
   presentUi();
 }

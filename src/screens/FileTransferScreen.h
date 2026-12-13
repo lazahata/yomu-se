@@ -2,7 +2,7 @@
 
 #include <string>
 
-#include "core/Screen.h"
+#include "ui/Screen.h"
 #include "network/FileTransferServer.h"
 
 // Shown once Wi-Fi is connected: runs the HTTP file transfer server and

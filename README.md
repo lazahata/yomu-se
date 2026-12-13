@@ -6,13 +6,15 @@ XTC reader for the Xteink X3 (ESP32-C3). This checkout is `yomu-se`. On the devi
 
 ```
 src/main.cpp          boot + loop
-src/core/             screen stack, input, settings, power, list UI
-src/network/          Wi-Fi join, HTTP file transfer, clock sync
+src/app/              settings, book progress, input, power, SD log, Wi-Fi session
+src/ui/               screen stack, shared widgets, localized UI text
+src/update/           SD firmware image verification + OTA flashing
+src/network/          Wi-Fi join, HTTP file transfer, resumable uploads, clock sync
 src/screens/          home, browser, reader, chapters, page jump, wifi, transfer, keyboard, language, settings, update
 src/platform/         chip workarounds
 lib/hal               X3 hardware drivers (UC8253/UC8279 display, SPI SD, ADC buttons, BQ27220, DS3231, QMI8658, deep sleep)
 lib/Gfx               portrait framebuffer + UI text
-lib/Xtch              XTC container + page blit
+lib/Xtc               XTC container + page blit
 lib/EpdFont           Ubuntu + JP UI fonts
 lib/Utf8              UTF-8 decoding helpers
 lib/Logging           serial + RTC ring-buffer logging

@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <cstring>
 
-#include "core/Settings.h"
+#include "app/Settings.h"
 
 namespace {
 constexpr const char* kXferProfilePath = "/.yomu/xfer.txt";
@@ -18,7 +18,6 @@ constexpr uint64_t kPromoteBytes = 8ull * 1024 * 1024;
 constexpr uint64_t kCeilingClearBytes = 64ull * 1024 * 1024;
 constexpr uint16_t kRemountPaceMs = 250;
 
-constexpr uint32_t kDefaultBootSpiHz = 10000000;
 constexpr uint8_t kDefaultLevel = 2;
 constexpr uint8_t kSafeCmd24Level = 2;
 
@@ -65,7 +64,7 @@ void WritePacer::begin() {
   savePending = false;
   cleanBytesAtLevel = 0;
   cleanBytesSinceCeiling = 0;
-  bootSpiHz = Storage.spiHz() != 0 ? Storage.spiHz() : kDefaultBootSpiHz;
+  bootSpiHz = Storage.spiHz() != 0 ? Storage.spiHz() : x3::kSdDefaultSpiHz;
   activeSpiHz = bootSpiHz;
 
   loadLearnedLevel();
@@ -178,6 +177,23 @@ void WritePacer::onWriteFailed(const char* reason, const uint64_t atOffset) {
 bool WritePacer::applyBusAction() {
   bool mounted = Storage.ready();
 
+  if (!recoveryPending && needsClockChange()) {
+    const uint32_t prevHz = activeSpiHz;
+    const uint32_t targetHz = profile().spiHz;
+    if (Storage.remount(targetHz, false)) {
+      activeSpiHz = targetHz;
+      mounted = true;
+      LOG_INF("XFER", "SD SPI clock %lu -> %lu Hz (level %u/%u)", static_cast<unsigned long>(prevHz),
+              static_cast<unsigned long>(targetHz), static_cast<unsigned>(currentLevel + 1),
+              static_cast<unsigned>(kLevelCount));
+    } else {
+      // Probed clock did not mount cleanly; step down and fall through to recovery.
+      const uint8_t target = currentLevel > 0 ? static_cast<uint8_t>(currentLevel - 1) : 0;
+      demote(target, "clock probe failed", 0);
+      recoveryPending = true;
+    }
+  }
+
   if (recoveryPending) {
     recoveryPending = false;
     mounted = false;
@@ -195,22 +211,6 @@ bool WritePacer::applyBusAction() {
         break;
       }
       demote(static_cast<uint8_t>(currentLevel - 1), "remount failed", 0);
-    }
-  } else if (needsClockChange()) {
-    const uint32_t prevHz = activeSpiHz;
-    const uint32_t targetHz = profile().spiHz;
-    if (Storage.remount(targetHz, false)) {
-      activeSpiHz = targetHz;
-      mounted = true;
-      LOG_INF("XFER", "SD SPI clock %lu -> %lu Hz (level %u/%u)", static_cast<unsigned long>(prevHz),
-              static_cast<unsigned long>(targetHz), static_cast<unsigned>(currentLevel + 1),
-              static_cast<unsigned>(kLevelCount));
-    } else {
-      // Probed clock did not mount cleanly; step down and recover at a safe clock.
-      const uint8_t target = currentLevel > 0 ? static_cast<uint8_t>(currentLevel - 1) : 0;
-      demote(target, "clock probe failed", 0);
-      recoveryPending = true;
-      return applyBusAction();
     }
   }
 

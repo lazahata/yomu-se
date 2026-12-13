@@ -58,10 +58,10 @@ bool WifiManager::scanComplete(std::vector<Network>& out) {
 void WifiManager::connect(const char* ssid, const char* password, const unsigned long timeoutMs) {
   if (!ssid || ssid[0] == '\0') {
     LOG_ERR("WIFI", "Refusing connect with empty SSID");
-    connectStartMs = millis();
-    connectTimeoutMs = 0;
+    connectFailed = true;
     return;
   }
+  connectFailed = false;
   LOG_INF("WIFI", "Connecting to '%s'", ssid);
   WiFi.persistent(false);  // Credentials live in WifiCredentialStore, not NVS.
   WiFi.setAutoReconnect(false);
@@ -83,6 +83,9 @@ void WifiManager::connect(const char* ssid, const char* password, const unsigned
 void WifiManager::abortConnect() { WiFi.disconnect(); }
 
 WifiManager::ConnectState WifiManager::pollConnect() {
+  if (connectFailed) {
+    return ConnectState::Failed;
+  }
   const wl_status_t status = WiFi.status();
   if (status == WL_CONNECTED) {
     // Disable STA modem-sleep: its periodic radio naps add real latency to
@@ -107,6 +110,18 @@ WifiManager::ConnectState WifiManager::pollConnect() {
   }
   return ConnectState::Connecting;
 }
+
+void WifiManager::prepareForTransfer() {
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  // Dial back from 19.5 dBm max PA bursts on battery so the 3.3V rail and
+  // shared SPI SD bus stay clean during sustained writes.
+  WiFi.setTxPower(WIFI_POWER_15dBm);
+}
+
+bool WifiManager::isConnected() const { return WiFi.status() == WL_CONNECTED; }
+int WifiManager::rssi() const { return WiFi.RSSI(); }
+std::string WifiManager::localIp() const { return WiFi.localIP().toString().c_str(); }
 
 void WifiManager::disconnect() {
   WiFi.disconnect(true /* wifioff */);
