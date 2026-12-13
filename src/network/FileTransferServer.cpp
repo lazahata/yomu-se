@@ -1,13 +1,12 @@
 #include "network/FileTransferServer.h"
 
-#include <Arduino.h>
-#include <ESPmDNS.h>
 #include <HalGPIO.h>
 #include <HalStorage.h>
+#include <HalTime.h>
 #include <Logging.h>
 #include <Memory.h>
-#include <WebServer.h>
-#include <WiFi.h>
+#include <esp_heap_caps.h>
+#include <mdns.h>
 
 #include <cstdint>
 #include <string>
@@ -15,7 +14,9 @@
 #include "app/BookProgress.h"
 #include "app/Settings.h"
 #include "app/Version.h"
+#include "network/HttpServer.h"
 #include "network/TransferUtils.h"
+#include "network/WifiManager.h"
 #include "network/html/FileManagerPage.generated.h"
 
 namespace {
@@ -31,9 +32,9 @@ void FileTransferServer::sendJson(const int status, const char* body) const {
 }
 
 bool FileTransferServer::begin() {
-  server = makeUniqueNoThrow<WebServer>(80);
+  server = makeUniqueNoThrow<HttpServer>(80);
   if (!server) {
-    LOG_ERR("XFER", "OOM: WebServer");
+    LOG_ERR("XFER", "OOM: HttpServer");
     return false;
   }
 
@@ -42,32 +43,37 @@ bool FileTransferServer::begin() {
     return false;
   }
 
-  server->on("/", HTTP_GET, [this]() { handleRoot(); });
-  server->on("/api/status", HTTP_GET, [this]() { handleStatus(); });
-  server->on("/api/timezone", HTTP_POST, [this]() { handleTimezone(); });
-  server->on("/api/files", HTTP_GET, [this]() { handleFileList(); });
-  server->on("/download", HTTP_GET, [this]() { handleDownload(); });
-  server->on("/mkdir", HTTP_POST, [this]() { handleMkdir(); });
-  server->on("/rename", HTTP_POST, [this]() { handleRename(); });
-  server->on("/move", HTTP_POST, [this]() { handleMove(); });
-  server->on("/delete", HTTP_POST, [this]() { handleDelete(); });
+  server->on("/", HttpMethod::Get, [this]() { handleRoot(); });
+  server->on("/api/status", HttpMethod::Get, [this]() { handleStatus(); });
+  server->on("/api/timezone", HttpMethod::Post, [this]() { handleTimezone(); });
+  server->on("/api/files", HttpMethod::Get, [this]() { handleFileList(); });
+  server->on("/download", HttpMethod::Get, [this]() { handleDownload(); });
+  server->on("/mkdir", HttpMethod::Post, [this]() { handleMkdir(); });
+  server->on("/rename", HttpMethod::Post, [this]() { handleRename(); });
+  server->on("/move", HttpMethod::Post, [this]() { handleMove(); });
+  server->on("/delete", HttpMethod::Post, [this]() { handleDelete(); });
   server->onNotFound([this]() { handleNotFound(); });
 
-  server->begin();
+  if (!server->begin()) {
+    uploads.stop();
+    server.reset();
+    return false;
+  }
 
   mdnsHostname = gpio.shortName();
-  mdnsStarted = MDNS.begin(mdnsHostname.c_str());
+  mdnsStarted = (mdns_init() == ESP_OK && mdns_hostname_set(mdnsHostname.c_str()) == ESP_OK &&
+                 mdns_service_add(nullptr, "_http", "_tcp", 80, nullptr, 0) == ESP_OK);
   const xfer::RadioSnap radio = xfer::radioSnap();
+  const unsigned maxAlloc = static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
   if (mdnsStarted) {
-    MDNS.addService("http", "tcp", 80);
     LOG_INF("XFER", "Server started on port 80, mdns=%s.local freeHeap=%u maxAlloc=%u wifi=%d rssi=%d usb=%d",
-            mdnsHostname.c_str(), radio.heap, static_cast<unsigned>(ESP.getMaxAllocHeap()), radio.status, radio.rssi,
-            radio.usb);
+            mdnsHostname.c_str(), radio.heap, maxAlloc, radio.status, radio.rssi, radio.usb);
   } else {
+    mdns_free();
     LOG_ERR("XFER", "mDNS failed to start");
     mdnsHostname.clear();
-    LOG_INF("XFER", "Server started on port 80, freeHeap=%u maxAlloc=%u wifi=%d rssi=%d usb=%d", radio.heap,
-            static_cast<unsigned>(ESP.getMaxAllocHeap()), radio.status, radio.rssi, radio.usb);
+    LOG_INF("XFER", "Server started on port 80, freeHeap=%u maxAlloc=%u wifi=%d rssi=%d usb=%d", radio.heap, maxAlloc,
+            radio.status, radio.rssi, radio.usb);
   }
   return true;
 }
@@ -75,7 +81,7 @@ bool FileTransferServer::begin() {
 void FileTransferServer::stop() {
   uploads.stop();
   if (mdnsStarted) {
-    MDNS.end();
+    mdns_free();
     mdnsStarted = false;
     mdnsHostname.clear();
   }
@@ -95,8 +101,7 @@ void FileTransferServer::handleClient() {
 void FileTransferServer::handleRoot() const {
   server->sendHeader("Content-Encoding", "gzip");
   server->sendHeader("Cache-Control", "no-store");
-  server->send_P(200, "text/html; charset=utf-8", reinterpret_cast<const char*>(kFileManagerPageGz),
-                 kFileManagerPageGzLen);
+  server->sendBytes(200, "text/html; charset=utf-8", kFileManagerPageGz, kFileManagerPageGzLen);
 }
 
 void FileTransferServer::handleStatus() const {
@@ -105,11 +110,11 @@ void FileTransferServer::handleStatus() const {
   json += "{\"version\":\"";
   xfer::appendJsonEscaped(json, YOMU_VERSION);
   json += "\",\"ip\":\"";
-  xfer::appendJsonEscaped(json, WiFi.localIP().toString().c_str());
+  xfer::appendJsonEscaped(json, wifiManager.localIp().c_str());
   json += "\",\"ssid\":\"";
-  xfer::appendJsonEscaped(json, WiFi.SSID().c_str());
+  xfer::appendJsonEscaped(json, wifiManager.connectedSsid().c_str());
   json += "\",\"freeHeap\":";
-  json += std::to_string(static_cast<unsigned long>(ESP.getFreeHeap()));
+  json += std::to_string(static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_8BIT)));
   json += ",\"uptime\":";
   json += std::to_string(static_cast<unsigned long>(millis() / 1000));
   json += ",\"utcOffsetQ\":";
@@ -144,7 +149,7 @@ void FileTransferServer::handleTimezone() {
 
 void FileTransferServer::handleFileList() const {
   std::string path;
-  const String rawArg = server->hasArg("path") ? server->arg("path") : String("/");
+  const std::string rawArg = server->hasArg("path") ? server->arg("path") : std::string("/");
   if (!xfer::normalizePath(rawArg.c_str(), &path, true)) {
     sendJson(403, "{\"error\":\"Protected path\"}");
     return;
@@ -166,8 +171,9 @@ void FileTransferServer::handleFileList() const {
   // Stream the JSON array in small chunks so a 256-entry directory never
   // allocates two 20-40 KB buffers at once on the PSRAM-less X3.
   server->sendHeader("Cache-Control", "no-store");
-  server->setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server->send(200, "application/json", "");
+  if (!server->beginChunked(200, "application/json")) {
+    return;
+  }
 
   std::string out;
   out.reserve(1024);
@@ -200,13 +206,15 @@ void FileTransferServer::handleFileList() const {
     out += isDir ? "true" : "false";
     out += "}";
     if (out.size() >= 512) {
-      server->sendContent(out.c_str());
+      if (!server->sendChunk(out.data(), out.size())) {
+        return;
+      }
       out.clear();
     }
   }
   out.push_back(']');
-  server->sendContent(out.c_str());
-  server->sendContent("");
+  (void)server->sendChunk(out.data(), out.size());
+  (void)server->endChunked();
 }
 
 void FileTransferServer::handleDownload() const {
@@ -245,10 +253,9 @@ void FileTransferServer::handleDownload() const {
   header += '"';
   server->sendHeader("Content-Disposition", header.c_str());
   server->sendHeader("Cache-Control", "no-store");
-  server->setContentLength(static_cast<size_t>(bytes));
-  server->send(200, "application/octet-stream", "");
-  server->client().setNoDelay(true);
-  server->client().setTimeout(xfer::kChunkSocketTimeoutMs);
+  if (!server->beginStream(200, "application/octet-stream", bytes)) {
+    return;
+  }
 
   uint64_t sent = 0;
   while (sent < bytes) {
@@ -259,7 +266,7 @@ void FileTransferServer::handleDownload() const {
       LOG_ERR("XFER", "Download read failed: %s at %llu", path.c_str(), static_cast<unsigned long long>(sent));
       break;
     }
-    if (!xfer::writeAll(server->client(), buffer.get(), static_cast<size_t>(n))) {
+    if (!server->writeRaw(buffer.get(), static_cast<size_t>(n))) {
       const xfer::RadioSnap radio = xfer::radioSnap();
       LOG_ERR("XFER", "Download stalled: %s wifi=%d rssi=%d usb=%d heap=%u", path.c_str(), radio.status, radio.rssi,
               radio.usb, radio.heap);
@@ -279,12 +286,12 @@ void FileTransferServer::handleMkdir() const {
     return;
   }
   std::string parent;
-  const String rawParent = server->hasArg("path") ? server->arg("path") : String("/");
+  const std::string rawParent = server->hasArg("path") ? server->arg("path") : std::string("/");
   if (!xfer::normalizePath(rawParent.c_str(), &parent, true)) {
     server->send(403, "text/plain", "Protected folder");
     return;
   }
-  const std::string name = server->arg("name").c_str();
+  const std::string name = server->arg("name");
   if (!xfer::validEntryName(name, false)) {
     server->send(400, "text/plain", "Invalid folder name");
     return;
@@ -307,7 +314,7 @@ void FileTransferServer::handleRename() const {
     server->send(403, "text/plain", "Protected file");
     return;
   }
-  const std::string newName = server->arg("name").c_str();
+  const std::string newName = server->arg("name");
   if (!xfer::validEntryName(newName, false) || xfer::isDisallowedBookExt(newName.c_str())) {
     server->send(400, "text/plain", "Invalid name");
     return;

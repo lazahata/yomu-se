@@ -5,7 +5,7 @@
 
 #include "network/UploadSession.h"
 
-class WebServer;
+class HttpServer;
 
 // HTTP-only file transfer server: serves the gzipped file manager page and
 // CRUD / download endpoints against the SD card, delegating resumable chunked
@@ -23,7 +23,7 @@ class FileTransferServer {
   const std::string& hostname() const { return mdnsHostname; }
 
  private:
-  std::unique_ptr<WebServer> server;
+  std::unique_ptr<HttpServer> server;
   UploadSession uploads;
   bool mdnsStarted = false;
   std::string mdnsHostname;

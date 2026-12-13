@@ -1,5 +1,6 @@
 #include "HalClock.h"
 
+#include <HalTime.h>
 #include <Logging.h>
 
 #include "X3I2c.h"

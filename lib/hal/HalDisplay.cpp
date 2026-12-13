@@ -1,7 +1,7 @@
 #include "HalDisplay.h"
 
+#include <HalTime.h>
 #include <Logging.h>
-#include <SPI.h>
 #include <driver/gpio.h>
 
 #include <cstdlib>
@@ -9,6 +9,7 @@
 
 #include "HalGPIO.h"
 #include "X3PanelLuts.h"
+#include "X3Spi.h"
 
 HalDisplay display;
 
@@ -45,7 +46,27 @@ constexpr uint8_t CMD_LV_SELECTION = 0xE1;
 constexpr uint8_t kFullWindow[9] = {0x00, 0x00, 0x03, 0x17, 0x00, 0x00, 0x02, 0x0F, 0x01};
 constexpr unsigned long kBusyHookThresholdMs = 20;
 
-const SPISettings kEpdSpi(x3::kEpdSpiHz, MSBFIRST, SPI_MODE0);
+inline void setPin(const int8_t pin, const int level) { gpio_set_level(static_cast<gpio_num_t>(pin), level); }
+
+inline int getPin(const int8_t pin) { return gpio_get_level(static_cast<gpio_num_t>(pin)); }
+
+void pinOutput(const int8_t pin, const int level) {
+  const auto g = static_cast<gpio_num_t>(pin);
+  gpio_config_t cfg{};
+  cfg.pin_bit_mask = 1ULL << pin;
+  cfg.mode = GPIO_MODE_OUTPUT;
+  gpio_config(&cfg);
+  gpio_set_level(g, level);
+}
+
+void pinInput(const int8_t pin, const bool pullup = false) {
+  gpio_config_t cfg{};
+  cfg.pin_bit_mask = 1ULL << pin;
+  cfg.mode = GPIO_MODE_INPUT;
+  cfg.pull_up_en = pullup ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
+  cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+  gpio_config(&cfg);
+}
 
 const char* refreshName(const HalDisplay::RefreshMode mode) {
   switch (mode) {
@@ -70,11 +91,11 @@ void invertBytes(uint8_t* buf, const size_t len) {
 
 void bitbangWriteByte(uint8_t b) {
   for (uint8_t i = 0; i < 8; ++i) {
-    digitalWrite(x3::kSpiMosi, (b & 0x80) ? HIGH : LOW);
+    setPin(x3::kSpiMosi, (b & 0x80) ? 1 : 0);
     delayMicroseconds(1);
-    digitalWrite(x3::kSpiSclk, HIGH);
+    setPin(x3::kSpiSclk, 1);
     delayMicroseconds(1);
-    digitalWrite(x3::kSpiSclk, LOW);
+    setPin(x3::kSpiSclk, 0);
     b <<= 1;
   }
 }
@@ -84,30 +105,26 @@ void bitbangWriteByte(uint8_t b) {
 void HalDisplay::detectPanel() {
   // Stock X3 V6.3.15 panel identification: reset, bounded BUSY wait, half-duplex
   // 3-byte VER (0x70) read on MOSI/SDA. Byte 2 == 0x66 selects UC8279d.
-  pinMode(x3::kEpdCs, OUTPUT);
-  digitalWrite(x3::kEpdCs, HIGH);
-  pinMode(x3::kSpiSclk, OUTPUT);
-  digitalWrite(x3::kSpiSclk, LOW);
-  pinMode(x3::kEpdDc, OUTPUT);
-  digitalWrite(x3::kEpdDc, HIGH);
-  pinMode(x3::kSpiMosi, OUTPUT);
-  pinMode(x3::kEpdBusy, INPUT);
+  pinOutput(x3::kEpdCs, 1);
+  pinOutput(x3::kSpiSclk, 0);
+  pinOutput(x3::kEpdDc, 1);
+  pinOutput(x3::kSpiMosi, 0);
+  pinInput(x3::kEpdBusy);
 
   // Release any deep-sleep hold on RST before pulsing.
   gpio_hold_dis(static_cast<gpio_num_t>(x3::kEpdRst));
-  pinMode(x3::kEpdRst, OUTPUT);
-  digitalWrite(x3::kEpdRst, HIGH);
+  pinOutput(x3::kEpdRst, 1);
   delay(10);
-  digitalWrite(x3::kEpdRst, LOW);
+  setPin(x3::kEpdRst, 0);
   delay(50);
-  digitalWrite(x3::kEpdRst, HIGH);
+  setPin(x3::kEpdRst, 1);
   delay(50);
 
   const unsigned long start = millis();
   bool busyTimedOut = false;
   while (true) {
     delay(1);
-    if (digitalRead(x3::kEpdBusy) == HIGH) {
+    if (getPin(x3::kEpdBusy) == 1) {
       break;
     }
     if (millis() - start >= 300) {
@@ -117,34 +134,34 @@ void HalDisplay::detectPanel() {
   }
 
   uint8_t ver[3] = {};
-  digitalWrite(x3::kEpdCs, LOW);
-  digitalWrite(x3::kEpdDc, LOW);
+  setPin(x3::kEpdCs, 0);
+  setPin(x3::kEpdDc, 0);
   bitbangWriteByte(CMD_VER);
-  digitalWrite(x3::kEpdDc, HIGH);
+  setPin(x3::kEpdDc, 1);
   delayMicroseconds(1);
-  pinMode(x3::kSpiMosi, INPUT);  // stock releases SDA without pull-up
+  pinInput(x3::kSpiMosi);  // stock releases SDA without pull-up
   delayMicroseconds(2);
   for (uint8_t i = 0; i < 3; ++i) {
     uint8_t b = 0;
     for (uint8_t bit = 0; bit < 8; ++bit) {
-      digitalWrite(x3::kSpiSclk, LOW);
+      setPin(x3::kSpiSclk, 0);
       delayMicroseconds(1);
-      digitalWrite(x3::kSpiSclk, HIGH);
+      setPin(x3::kSpiSclk, 1);
       delayMicroseconds(1);
-      b = static_cast<uint8_t>((b << 1) | (digitalRead(x3::kSpiMosi) == HIGH ? 1 : 0));
+      b = static_cast<uint8_t>((b << 1) | (getPin(x3::kSpiMosi) == 1 ? 1 : 0));
     }
     ver[i] = b;
-    digitalWrite(x3::kSpiSclk, LOW);
+    setPin(x3::kSpiSclk, 0);
     delayMicroseconds(1);
   }
-  digitalWrite(x3::kEpdCs, HIGH);
+  setPin(x3::kEpdCs, 1);
 
-  // Release pins cleanly before SPI.begin() claims them.
-  pinMode(x3::kSpiSclk, INPUT);
-  pinMode(x3::kSpiMosi, INPUT);
-  pinMode(x3::kEpdCs, INPUT_PULLUP);
-  pinMode(x3::kEpdDc, INPUT);
-  pinMode(x3::kEpdRst, INPUT);
+  // Release pins cleanly before SPI2 claims them.
+  pinInput(x3::kSpiSclk);
+  pinInput(x3::kSpiMosi);
+  pinInput(x3::kEpdCs, true);
+  pinInput(x3::kEpdDc);
+  pinInput(x3::kEpdRst);
 
   _isUc8279 = (ver[2] == 0x66);
   LOG_INF("EPD", "VER=%02X %02X %02X busyTimeout=%u -> %s", ver[0], ver[1], ver[2], busyTimedOut ? 1 : 0,
@@ -152,14 +169,12 @@ void HalDisplay::detectPanel() {
 }
 
 void HalDisplay::begin() {
-  SPI.begin(x3::kSpiSclk, x3::kSpiMiso, x3::kSpiMosi, x3::kEpdCs);
-  pinMode(x3::kEpdCs, OUTPUT);
-  pinMode(x3::kEpdDc, OUTPUT);
+  (void)x3spi::epdDevice();
+  pinOutput(x3::kEpdCs, 1);
+  pinOutput(x3::kEpdDc, 1);
   gpio_hold_dis(static_cast<gpio_num_t>(x3::kEpdRst));
-  pinMode(x3::kEpdRst, OUTPUT);
-  pinMode(x3::kEpdBusy, INPUT);
-  digitalWrite(x3::kEpdCs, HIGH);
-  digitalWrite(x3::kEpdDc, HIGH);
+  pinOutput(x3::kEpdRst, 1);
+  pinInput(x3::kEpdBusy);
 
   if (!_frameBuffer) {
     _frameBuffer = static_cast<uint8_t*>(malloc(x3::kFrameBufferSize));
@@ -241,52 +256,56 @@ void HalDisplay::deepSleep() {
 // -----------------------------------------------------------------------------
 
 void HalDisplay::resetPanel() {
-  digitalWrite(x3::kEpdRst, HIGH);
+  setPin(x3::kEpdRst, 1);
   delay(10);
-  digitalWrite(x3::kEpdRst, LOW);
+  setPin(x3::kEpdRst, 0);
   delay(10);
-  digitalWrite(x3::kEpdRst, HIGH);
+  setPin(x3::kEpdRst, 1);
   delay(60);  // 10 ms + 50 ms X3 settle
 }
 
 void HalDisplay::cmd(const uint8_t c) {
-  SPI.beginTransaction(kEpdSpi);
-  digitalWrite(x3::kEpdDc, LOW);
-  digitalWrite(x3::kEpdCs, LOW);
-  SPI.transfer(c);
-  digitalWrite(x3::kEpdCs, HIGH);
-  SPI.endTransaction();
+  spi_device_handle_t dev = x3spi::epdDevice();
+  x3spi::acquire(dev);
+  setPin(x3::kEpdDc, 0);
+  setPin(x3::kEpdCs, 0);
+  x3spi::transferByte(dev, c);
+  setPin(x3::kEpdCs, 1);
+  x3spi::release(dev);
 }
 
 void HalDisplay::data(const uint8_t d) {
-  SPI.beginTransaction(kEpdSpi);
-  digitalWrite(x3::kEpdDc, HIGH);
-  digitalWrite(x3::kEpdCs, LOW);
-  SPI.transfer(d);
-  digitalWrite(x3::kEpdCs, HIGH);
-  SPI.endTransaction();
+  spi_device_handle_t dev = x3spi::epdDevice();
+  x3spi::acquire(dev);
+  setPin(x3::kEpdDc, 1);
+  setPin(x3::kEpdCs, 0);
+  x3spi::transferByte(dev, d);
+  setPin(x3::kEpdCs, 1);
+  x3spi::release(dev);
 }
 
 void HalDisplay::data(const uint8_t* d, const uint16_t len) {
-  SPI.beginTransaction(kEpdSpi);
-  digitalWrite(x3::kEpdDc, HIGH);
-  digitalWrite(x3::kEpdCs, LOW);
-  SPI.writeBytes(d, len);
-  digitalWrite(x3::kEpdCs, HIGH);
-  SPI.endTransaction();
+  spi_device_handle_t dev = x3spi::epdDevice();
+  x3spi::acquire(dev);
+  setPin(x3::kEpdDc, 1);
+  setPin(x3::kEpdCs, 0);
+  x3spi::writeBytes(dev, d, len);
+  setPin(x3::kEpdCs, 1);
+  x3spi::release(dev);
 }
 
 void HalDisplay::cmdData(const uint8_t c, const uint8_t* d, const uint16_t len) {
-  SPI.beginTransaction(kEpdSpi);
-  digitalWrite(x3::kEpdCs, LOW);
-  digitalWrite(x3::kEpdDc, LOW);
-  SPI.transfer(c);
+  spi_device_handle_t dev = x3spi::epdDevice();
+  x3spi::acquire(dev);
+  setPin(x3::kEpdCs, 0);
+  setPin(x3::kEpdDc, 0);
+  x3spi::transferByte(dev, c);
   if (len > 0 && d != nullptr) {
-    digitalWrite(x3::kEpdDc, HIGH);
-    SPI.writeBytes(d, len);
+    setPin(x3::kEpdDc, 1);
+    x3spi::writeBytes(dev, d, len);
   }
-  digitalWrite(x3::kEpdCs, HIGH);
-  SPI.endTransaction();
+  setPin(x3::kEpdCs, 1);
+  x3spi::release(dev);
 }
 
 void HalDisplay::cmdData2(const uint8_t c, const uint8_t d0, const uint8_t d1) {
@@ -297,18 +316,18 @@ void HalDisplay::cmdData2(const uint8_t c, const uint8_t d0, const uint8_t d1) {
 void HalDisplay::waitBusy() {
   // X3 two-phase BUSY_N: wait for LOW edge (up to 1 s), then wait back to HIGH (up to 30 s).
   const unsigned long start = millis();
-  while (digitalRead(x3::kEpdBusy) == HIGH) {
+  while (getPin(x3::kEpdBusy) == 1) {
     delay(1);
     if (millis() - start > 1000) {
       return;
     }
   }
   bool longWait = false;
-  while (digitalRead(x3::kEpdBusy) == LOW) {
+  while (getPin(x3::kEpdBusy) == 0) {
     if (!longWait && millis() - start > kBusyHookThresholdMs) {
       longWait = true;
     }
-    if (!(longWait && _busyWaitSliceHook && _busyWaitSliceHook(x3::kEpdBusy, LOW))) {
+    if (!(longWait && _busyWaitSliceHook && _busyWaitSliceHook(x3::kEpdBusy, 0))) {
       delay(1);
     }
     if (millis() - start > 30000) {
@@ -319,28 +338,30 @@ void HalDisplay::waitBusy() {
 
 void HalDisplay::sendPlaneFlipped(const uint8_t ramCmd, const uint8_t* plane) {
   cmd(ramCmd);
-  SPI.beginTransaction(kEpdSpi);
-  digitalWrite(x3::kEpdCs, LOW);
-  digitalWrite(x3::kEpdDc, HIGH);
+  spi_device_handle_t dev = x3spi::epdDevice();
+  x3spi::acquire(dev);
+  setPin(x3::kEpdCs, 0);
+  setPin(x3::kEpdDc, 1);
   for (int y = x3::kDisplayHeight - 1; y >= 0; --y) {
-    SPI.writeBytes(plane + static_cast<uint32_t>(y) * x3::kDisplayWidthBytes, x3::kDisplayWidthBytes);
+    x3spi::writeBytes(dev, plane + static_cast<uint32_t>(y) * x3::kDisplayWidthBytes, x3::kDisplayWidthBytes);
   }
-  digitalWrite(x3::kEpdCs, HIGH);
-  SPI.endTransaction();
+  setPin(x3::kEpdCs, 1);
+  x3spi::release(dev);
 }
 
 void HalDisplay::fillPlane(const uint8_t ramCmd, const uint8_t fillByte) {
   uint8_t row[x3::kDisplayWidthBytes];
   memset(row, fillByte, sizeof(row));
   cmd(ramCmd);
-  SPI.beginTransaction(kEpdSpi);
-  digitalWrite(x3::kEpdCs, LOW);
-  digitalWrite(x3::kEpdDc, HIGH);
+  spi_device_handle_t dev = x3spi::epdDevice();
+  x3spi::acquire(dev);
+  setPin(x3::kEpdCs, 0);
+  setPin(x3::kEpdDc, 1);
   for (uint16_t y = 0; y < x3::kDisplayHeight; ++y) {
-    SPI.writeBytes(row, sizeof(row));
+    x3spi::writeBytes(dev, row, sizeof(row));
   }
-  digitalWrite(x3::kEpdCs, HIGH);
-  SPI.endTransaction();
+  setPin(x3::kEpdCs, 1);
+  x3spi::release(dev);
 }
 
 void HalDisplay::triggerRefresh() {

@@ -1,11 +1,5 @@
 #pragma once
 
-#include <Arduino.h>
-#include <HardwareSerial.h>
-#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
-#include <HWCDC.h>
-#endif
-
 #include <string>
 
 /*
@@ -17,26 +11,10 @@ Define LOG_LEVEL to control log verbosity:
 1 = ERR + INF
 2 = ERR + INF + DBG
 If not defined, defaults to 0
-
-If you have a legitimate need for raw Serial access (e.g., binary data,
-special formatting), use the underlying logSerial object directly:
-    logSerial.printf("Special case: %d\n", value);
-    logSerial.write(binaryData, length);
-
-The logSerial reference (defined below) points to the real Serial object and
-won't trigger deprecation warnings.
 */
 
 #ifndef LOG_LEVEL
 #define LOG_LEVEL 0
-#endif
-
-#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
-static HWCDC& logSerial = Serial;
-#define LOG_SERIAL_HAS_TX_TIMEOUT 1
-#else
-static HardwareSerial& logSerial = Serial;
-#define LOG_SERIAL_HAS_TX_TIMEOUT 0
 #endif
 
 void logPrintf(const char* level, const char* origin, const char* format, ...)

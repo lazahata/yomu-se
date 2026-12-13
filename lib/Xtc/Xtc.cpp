@@ -1,6 +1,7 @@
 #include "Xtc.h"
 
 #include <Gfx.h>
+#include <HalTime.h>
 #include <Logging.h>
 #include <esp_heap_caps.h>
 
@@ -42,7 +43,7 @@ size_t roundUpToBlock(const size_t size) {
 }
 
 void logHeap(const char* what) {
-  LOG_INF("XTC", "%s: freeHeap=%u largestFreeBlock=%u", what, static_cast<unsigned>(ESP.getFreeHeap()),
+  LOG_INF("XTC", "%s: freeHeap=%u largestFreeBlock=%u", what, static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT)),
           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
 }
 
@@ -108,7 +109,7 @@ bool XtcBook::reserveScratchBuffers(const uint16_t maxWidth, const uint16_t maxH
     return true;
   }
   LOG_ERR("XTC", "Failed to reserve page buffer (%lu bytes): freeHeap=%u largestFreeBlock=%u",
-          static_cast<unsigned long>(bitmapSize), static_cast<unsigned>(ESP.getFreeHeap()),
+          static_cast<unsigned long>(bitmapSize), static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT)),
           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
   return false;
 }
@@ -209,7 +210,7 @@ xtc::Error XtcBook::open(const char* path) {
   opened = true;
   LOG_INF("XTC", "Opened %s (%u pages, %dx%d, title='%s') freeHeap=%u largestFreeBlock=%u", filepath,
           header.pageCount, defaultWidth, defaultHeight, bookTitle,
-          static_cast<unsigned>(ESP.getFreeHeap()),
+          static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT)),
           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
   return xtc::Error::Ok;
 }
@@ -428,7 +429,7 @@ xtc::Error XtcBook::loadPageData(const uint32_t pageIndex, const xtc::PageInfo& 
 
   if (!growBuffer(pageBuffer, pageBufferCapacity, bitmapSize)) {
     LOG_ERR("XTC", "Failed to allocate page buffer (%lu bytes): freeHeap=%u largestFreeBlock=%u",
-            static_cast<unsigned long>(bitmapSize), static_cast<unsigned>(ESP.getFreeHeap()),
+            static_cast<unsigned long>(bitmapSize), static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT)),
             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
     return xtc::Error::OutOfMemory;
   }

@@ -1,8 +1,8 @@
 #include "screens/UpdateScreen.h"
 
-#include <Arduino.h>
 #include <Gfx.h>
 #include <HalDisplay.h>
+#include <HalTime.h>
 #include <Logging.h>
 #include <esp_system.h>
 

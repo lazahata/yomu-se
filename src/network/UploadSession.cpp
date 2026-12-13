@@ -1,9 +1,8 @@
 #include "network/UploadSession.h"
 
-#include <Arduino.h>
+#include <HalTime.h>
 #include <Logging.h>
 #include <Memory.h>
-#include <WebServer.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -11,6 +10,7 @@
 
 #include "app/BookProgress.h"
 #include "app/SdLog.h"
+#include "network/HttpServer.h"
 #include "network/TransferUtils.h"
 
 namespace {
@@ -30,61 +30,25 @@ std::string committedJson(const std::string& name) {
 }
 }  // namespace
 
-class UploadSession::ChunkHandler : public RequestHandler {
-  UploadSession& owner;
-
- public:
-  explicit ChunkHandler(UploadSession& owner) : owner(owner) {}
-
-  bool canHandle(WebServer& /*server*/, HTTPMethod method, const String& uri) override {
-    return method == HTTP_POST && uri == kChunkUri;
-  }
-  bool canRaw(WebServer& server, const String& uri) override {
-    return server.method() == HTTP_POST && uri == kChunkUri;
-  }
-
-  void raw(WebServer& /*server*/, const String& /*uri*/, HTTPRaw& raw) override {
-    switch (raw.status) {
-      case RAW_START:
-        owner.chunkStart();
-        break;
-      case RAW_WRITE:
-        owner.chunkWrite(raw.buf, raw.currentSize);
-        break;
-      case RAW_END:
-        owner.chunkEnd();
-        break;
-      case RAW_ABORTED:
-        owner.chunkAbort();
-        break;
-    }
-  }
-
-  bool handle(WebServer& /*server*/, HTTPMethod /*method*/, const String& /*uri*/) override {
-    owner.sendChunkResponse();
-    return true;
-  }
-};
-
-bool UploadSession::attach(WebServer& webServer) {
-  server = &webServer;
+bool UploadSession::attach(HttpServer& httpServer) {
+  server = &httpServer;
 
   // Query-string args aren't parsed for raw-body requests, so a chunk's
   // session id, offset, and checksum travel as headers.
   static const char* kCollectedHeaders[] = {"X-Up-Offset", "X-Up-Crc", "X-Up-Id"};
   server->collectHeaders(kCollectedHeaders, 3);
 
-  // WebServer::addHandler() takes ownership and deletes handlers in ~WebServer().
-  auto* handler = new (std::nothrow) ChunkHandler(*this);
-  if (!handler) {
-    LOG_ERR("XFER", "OOM: chunk handler");
-    server = nullptr;
-    return false;
-  }
-  server->addHandler(handler);
-  server->on("/api/upload/begin", HTTP_POST, [this]() { handleBegin(); });
-  server->on("/api/upload/commit", HTTP_POST, [this]() { handleCommit(); });
-  server->on("/api/upload/cancel", HTTP_POST, [this]() { handleCancel(); });
+  HttpServer::RawHandler raw;
+  raw.onStart = [this]() { chunkStart(); };
+  raw.onWrite = [this](const uint8_t* data, size_t len) { chunkWrite(data, len); };
+  raw.onEnd = [this]() { chunkEnd(); };
+  raw.onAbort = [this]() { chunkAbort(); };
+  raw.onRespond = [this]() { sendChunkResponse(); };
+  server->onRaw(kChunkUri, HttpMethod::Post, std::move(raw));
+
+  server->on("/api/upload/begin", HttpMethod::Post, [this]() { handleBegin(); });
+  server->on("/api/upload/commit", HttpMethod::Post, [this]() { handleCommit(); });
+  server->on("/api/upload/cancel", HttpMethod::Post, [this]() { handleCancel(); });
 
   pacer.begin();
   return true;
@@ -111,11 +75,15 @@ bool UploadSession::conflictsWith(const std::string& normPath) const {
 
 bool UploadSession::parseOptionalUploadId(uint32_t& idOut) const {
   idOut = 0;
-  if (!server->hasArg("id") || server->arg("id").isEmpty()) {
+  if (!server->hasArg("id")) {
+    return true;
+  }
+  const std::string idArg = server->arg("id");
+  if (idArg.empty()) {
     return true;
   }
   uint64_t parsed = 0;
-  if (!xfer::parseU64Strict(server->arg("id"), &parsed) || parsed > 0xFFFFFFFFull) {
+  if (!xfer::parseU64Strict(idArg, &parsed) || parsed > 0xFFFFFFFFull) {
     return false;
   }
   idOut = static_cast<uint32_t>(parsed);
@@ -288,7 +256,7 @@ UploadSession::VerifyResult UploadSession::verifyPartialOnCard() {
     cardCrc = xfer::crc32Feed(cardCrc, buf.get(), static_cast<size_t>(got));
     pos += static_cast<uint64_t>(got);
     if (pos >= nextKeepAlive) {
-      server->sendContent(" ");
+      server->sendChunk(" ", 1);
       nextKeepAlive = pos + (1024ull * 1024);
     }
     xfer::pumpNetwork();
@@ -383,13 +351,13 @@ void UploadSession::handleBegin() {
     applyPendingPacerAction();
   }
   std::string dir;
-  const String rawDir = server->hasArg("path") ? server->arg("path") : String("/");
+  const std::string rawDir = server->hasArg("path") ? server->arg("path") : std::string("/");
   if (!xfer::normalizePath(rawDir.c_str(), &dir, true)) {
     LOG_ERR("XFER", "Rejected upload dir");
     server->send(403, "application/json", "{\"error\":\"Protected folder\"}");
     return;
   }
-  const std::string name = server->hasArg("name") ? server->arg("name").c_str() : "";
+  const std::string name = server->hasArg("name") ? server->arg("name") : std::string();
   if (!xfer::validEntryName(name, true)) {
     LOG_ERR("XFER", "Rejected upload name");
     server->send(400, "application/json", "{\"error\":\"Invalid file name\"}");
@@ -474,12 +442,11 @@ void UploadSession::handleCommit() {
   // Stream a chunked 200 JSON reply with whitespace keep-alives during verification.
   sdlog::setDeferred(true);
   ScopedCleanup undeferLog([] { sdlog::setDeferred(false); });
-  server->setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server->send(200, "application/json", "");
+  server->beginChunked(200, "application/json");
 
   auto finishChunked = [&](const std::string& json) {
-    server->sendContent(json.c_str());
-    server->sendContent("");
+    server->sendChunk(json.data(), json.size());
+    server->endChunked();
   };
 
   const VerifyResult verified = verifyPartialOnCard();
@@ -542,8 +509,8 @@ void UploadSession::handleCancel() {
     return;
   }
   std::string dir;
-  const String rawDir = server->hasArg("path") ? server->arg("path") : String("/");
-  const std::string name = server->hasArg("name") ? server->arg("name").c_str() : "";
+  const std::string rawDir = server->hasArg("path") ? server->arg("path") : std::string("/");
+  const std::string name = server->hasArg("name") ? server->arg("name") : std::string();
   if (xfer::normalizePath(rawDir.c_str(), &dir, true) && xfer::validEntryName(name, true)) {
     xfer::removeUploadArtifacts(xfer::joinPath(dir.c_str(), name.c_str()));
   }
@@ -608,8 +575,6 @@ void UploadSession::chunkStart() {
   sdlog::setDeferred(true);
   chunk = Chunk();
   chunk.started = true;
-  server->client().setNoDelay(true);
-  server->client().setTimeout(xfer::kChunkSocketTimeoutMs);
 
   if (!upload.active || !upload.file) {
     failChunk(409, "no upload in progress");
@@ -636,7 +601,7 @@ void UploadSession::chunkStart() {
     failChunk(400, "bad X-Up-Crc");
     return;
   }
-  const int contentLength = server->clientContentLength();
+  const int64_t contentLength = server->contentLength();
   if (contentLength <= 0 || static_cast<uint64_t>(contentLength) > kMaxChunkBytes) {
     failChunk(400, "bad chunk length");
     return;

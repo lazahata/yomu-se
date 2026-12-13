@@ -1,25 +1,84 @@
 #include "HalStorage.h"
 
-#include <Arduino.h>
-#include <FS.h>  // must precede SdFat.h to avoid File typedef collision
+#include <HalTime.h>
 #include <Logging.h>
 #include <Memory.h>
-#include <SPI.h>
+#ifndef SS
+#define SS 0
+#endif
 #include <SdFat.h>
 #include <driver/gpio.h>
 
+#include <algorithm>
+
+#include "X3Spi.h"
+
+void sdCsInit(const SdCsPin_t pin) {
+  gpio_config_t cfg{};
+  cfg.pin_bit_mask = 1ULL << pin;
+  cfg.mode = GPIO_MODE_OUTPUT;
+  gpio_config(&cfg);
+  gpio_set_level(static_cast<gpio_num_t>(pin), 1);
+}
+
+void sdCsWrite(const SdCsPin_t pin, const bool level) { gpio_set_level(static_cast<gpio_num_t>(pin), level ? 1 : 0); }
+
 namespace {
 
+class IdfSdSpiDriver : public SdSpiBaseClass {
+ public:
+  void begin(SdSpiConfig /*config*/) override {
+    x3spi::ensureBus();
+    dev = x3spi::sdDevice(clockHz);
+  }
+
+  void activate() override {
+    if (!dev) {
+      dev = x3spi::sdDevice(clockHz);
+    }
+    x3spi::acquire(dev);
+  }
+
+  void deactivate() override { x3spi::release(dev); }
+
+  uint8_t receive() override { return x3spi::transferByte(dev, 0xFF); }
+
+  uint8_t receive(uint8_t* buf, const size_t count) override {
+    x3spi::readBytes(dev, buf, count);
+    return 0;
+  }
+
+  void send(const uint8_t data) override { (void)x3spi::transferByte(dev, data); }
+
+  void send(const uint8_t* buf, const size_t count) override { x3spi::writeBytes(dev, buf, count); }
+
+  void setSckSpeed(const uint32_t maxSck) override {
+    clockHz = maxSck;
+    dev = x3spi::sdDevice(clockHz);
+  }
+
+ private:
+  uint32_t clockHz = 400000;
+  spi_device_handle_t dev = nullptr;
+};
+
+IdfSdSpiDriver g_sdSpi;
 SdFs g_sd;
 
+void pinOutput(const int8_t pin, const int level) {
+  gpio_config_t cfg{};
+  cfg.pin_bit_mask = 1ULL << pin;
+  cfg.mode = GPIO_MODE_OUTPUT;
+  gpio_config(&cfg);
+  gpio_set_level(static_cast<gpio_num_t>(pin), level);
+}
+
 void cutSdRail() {
-  pinMode(x3::kSdCs, OUTPUT);
-  digitalWrite(x3::kSdCs, LOW);
+  pinOutput(x3::kSdCs, 0);
   gpio_hold_dis(static_cast<gpio_num_t>(x3::kSdPowerPin));
-  pinMode(x3::kSdPowerPin, OUTPUT);
-  digitalWrite(x3::kSdPowerPin, LOW);
+  pinOutput(x3::kSdPowerPin, 0);
   delay(60);
-  digitalWrite(x3::kSdCs, HIGH);
+  gpio_set_level(static_cast<gpio_num_t>(x3::kSdCs), 1);
 }
 
 }  // namespace
@@ -40,17 +99,15 @@ HalFile& HalFile::operator=(HalFile&&) = default;
 bool HalStorage::begin() {
   // Release any deep-sleep hold on the SD power rail before enabling it.
   gpio_hold_dis(static_cast<gpio_num_t>(x3::kSdPowerPin));
-  pinMode(x3::kSdPowerPin, OUTPUT);
-  digitalWrite(x3::kSdPowerPin, HIGH);
+  pinOutput(x3::kSdPowerPin, 1);
   delay(10);
 
   // Deselect the display on the shared SPI bus before probing the SD card.
-  pinMode(x3::kEpdCs, OUTPUT);
-  digitalWrite(x3::kEpdCs, HIGH);
+  pinOutput(x3::kEpdCs, 1);
 
-  SPI.begin(x3::kSpiSclk, x3::kSpiMiso, x3::kSpiMosi, x3::kSdCs);
+  x3spi::ensureBus();
 
-  const bool cardReady = g_sd.cardBegin(SdSpiConfig(x3::kSdCs, SHARED_SPI, currentSpiHz));
+  const bool cardReady = g_sd.cardBegin(SdSpiConfig(x3::kSdCs, SHARED_SPI, currentSpiHz, &g_sdSpi));
   const bool volumeReady = cardReady && g_sd.volumeBegin();
   if (!volumeReady) {
     LOG_ERR("SD", "init failed (err=0x%02X data=0x%02X clk=%luHz)", g_sd.sdErrorCode(), g_sd.sdErrorData(),
@@ -120,7 +177,7 @@ size_t HalStorage::readFileToBuffer(const char* path, char* buffer, const size_t
   const size_t maxToRead = bufferSize - 1;
   size_t total = 0;
   while (f.available() && total < maxToRead) {
-    const size_t want = min(maxToRead - total, static_cast<size_t>(64));
+    const size_t want = std::min(maxToRead - total, static_cast<size_t>(64));
     const int r = f.read(buffer + total, want);
     if (r <= 0) {
       break;

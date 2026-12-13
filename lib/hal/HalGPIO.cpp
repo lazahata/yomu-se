@@ -1,13 +1,17 @@
 #include "HalGPIO.h"
 
-#include <SPI.h>
+#include <HalTime.h>
+#include <driver/gpio.h>
+#include <esp_adc/adc_oneshot.h>
 #include <esp_sleep.h>
+#include <esp_system.h>
 
 #include <climits>
 
 #include "HalDisplay.h"
 #include "X3I2c.h"
 #include "X3Pins.h"
+#include "X3Spi.h"
 
 HalGPIO gpio;
 
@@ -20,6 +24,10 @@ constexpr unsigned long kDebounceDelayMs = 5;
 
 constexpr uint8_t kBq27220CurrentReg = 0x0C;
 
+adc_oneshot_unit_handle_t s_adcUnit = nullptr;
+adc_channel_t s_adcCh1 = ADC_CHANNEL_1;
+adc_channel_t s_adcCh2 = ADC_CHANNEL_2;
+
 int buttonFromAdc(const int adcValue, const int ranges[], const int count) {
   for (int i = 0; i < count; ++i) {
     if (ranges[i + 1] < adcValue && adcValue <= ranges[i]) {
@@ -29,32 +37,60 @@ int buttonFromAdc(const int adcValue, const int ranges[], const int count) {
   return -1;
 }
 
+int readAdc(const adc_channel_t ch) {
+  if (!s_adcUnit) {
+    return 4095;
+  }
+  int raw = 4095;
+  if (adc_oneshot_read(s_adcUnit, ch, &raw) != ESP_OK) {
+    return 4095;
+  }
+  return raw;
+}
+
 }  // namespace
 
 void HalGPIO::begin() {
   // Probe panel controller (UC8253 vs UC8279d) before SPI owns the display pins.
   display.detectPanel();
 
-  SPI.begin(x3::kSpiSclk, x3::kSpiMiso, x3::kSpiMosi, x3::kEpdCs);
+  x3spi::ensureBus();
 
-  pinMode(x3::kBtnAdc1, INPUT);
-  pinMode(x3::kBtnAdc2, INPUT);
-  pinMode(x3::kBtnPower, INPUT_PULLUP);
-  analogSetAttenuation(ADC_11db);
+  gpio_config_t pwrCfg{};
+  pwrCfg.pin_bit_mask = 1ULL << x3::kBtnPower;
+  pwrCfg.mode = GPIO_MODE_INPUT;
+  pwrCfg.pull_up_en = GPIO_PULLUP_ENABLE;
+  pwrCfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+  gpio_config(&pwrCfg);
+
+  adc_unit_t unit1 = ADC_UNIT_1;
+  adc_unit_t unit2 = ADC_UNIT_1;
+  (void)adc_oneshot_io_to_channel(x3::kBtnAdc1, &unit1, &s_adcCh1);
+  (void)adc_oneshot_io_to_channel(x3::kBtnAdc2, &unit2, &s_adcCh2);
+
+  adc_oneshot_unit_init_cfg_t unitCfg{};
+  unitCfg.unit_id = unit1;
+  if (adc_oneshot_new_unit(&unitCfg, &s_adcUnit) == ESP_OK) {
+    adc_oneshot_chan_cfg_t chanCfg{};
+    chanCfg.atten = ADC_ATTEN_DB_12;
+    chanCfg.bitwidth = ADC_BITWIDTH_12;
+    (void)adc_oneshot_config_channel(s_adcUnit, s_adcCh1, &chanCfg);
+    (void)adc_oneshot_config_channel(s_adcUnit, s_adcCh2, &chanCfg);
+  }
 }
 
 uint8_t HalGPIO::readRawState() const {
   uint8_t state = 0;
 
-  const int b1 = buttonFromAdc(analogRead(x3::kBtnAdc1), kAdcRanges1, 4);
+  const int b1 = buttonFromAdc(readAdc(s_adcCh1), kAdcRanges1, 4);
   if (b1 >= 0) {
     state |= static_cast<uint8_t>(1u << b1);
   }
-  const int b2 = buttonFromAdc(analogRead(x3::kBtnAdc2), kAdcRanges2, 2);
+  const int b2 = buttonFromAdc(readAdc(s_adcCh2), kAdcRanges2, 2);
   if (b2 >= 0) {
     state |= static_cast<uint8_t>(1u << (b2 + 4));
   }
-  if (digitalRead(x3::kBtnPower) == LOW) {
+  if (gpio_get_level(static_cast<gpio_num_t>(x3::kBtnPower)) == 0) {
     state |= static_cast<uint8_t>(1u << BTN_POWER);
   }
   return state;

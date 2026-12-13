@@ -1,6 +1,5 @@
 #pragma once
 
-#include <Arduino.h>
 #include <cstdint>
 
 // Portrait flick detector backed by the X3's QMI8658 IMU.

@@ -25,12 +25,11 @@ def generate() -> None:
     lines = [
         "#pragma once",
         "// Auto-generated from src/network/html/file_manager.html by tools/gen_web_asset.py.",
-        "#include <pgmspace.h>",
         "#include <cstddef>",
         "#include <cstdint>",
         "",
         f"inline constexpr size_t kFileManagerPageGzLen = {len(gz)};",
-        "inline const uint8_t kFileManagerPageGz[] PROGMEM = {",
+        "inline const uint8_t kFileManagerPageGz[] = {",
     ]
     for i in range(0, len(gz), 16):
         chunk = ", ".join(f"0x{b:02x}" for b in gz[i : i + 16])

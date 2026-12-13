@@ -1,17 +1,17 @@
 #include "app/Power.h"
 
-#include <Arduino.h>
 #include <Gfx.h>
 #include <HalDisplay.h>
 #include <HalGPIO.h>
 #include <HalPowerManager.h>
 #include <HalStorage.h>
 #include <HalTiltSensor.h>
+#include <HalTime.h>
 #include <Logging.h>
-#include <WiFi.h>
 
 #include "app/SdLog.h"
 #include "app/Settings.h"
+#include "network/WifiManager.h"
 #include "ui/ScreenManager.h"
 
 extern Gfx gfx;
@@ -68,9 +68,8 @@ void paintReaderCornerDots(const bool gyroOff, const bool powerOff) {
 void enterDeepSleep() {
   // Sleep prep (panel refresh, GPIO13 latch) must not run at the 10 MHz idle clock.
   HalPowerManager::Lock powerLock;
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
-    WiFi.disconnect(true);
-    WiFi.mode(WIFI_OFF);
+  if (wifiManager.isActive()) {
+    wifiManager.disconnect();
   }
   sdlog::flush();
   if (screenManager.isReader()) {

@@ -1,9 +1,15 @@
 #include "Logging.h"
 
+#include <esp_attr.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/portmacro.h>
+#include <hal/usb_serial_jtag_ll.h>
 
 #include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
 #include <string>
 
 #define MAX_ENTRY_LEN 256
@@ -22,6 +28,34 @@ static constexpr uint32_t LOG_RTC_MAGIC = 0xDEADBEEF;
 
 static LogSinkFn logSink = nullptr;
 static portMUX_TYPE logMux = portMUX_INITIALIZER_UNLOCKED;
+
+namespace {
+
+void writeUsbSerial(const char* data, const size_t len) {
+  if (!data || len == 0) {
+    return;
+  }
+  const auto* p = reinterpret_cast<const uint8_t*>(data);
+  size_t off = 0;
+  // 1 ms total budget so an unplugged USB port never stalls the main loop.
+  const int64_t deadlineUs = esp_timer_get_time() + 1000;
+  while (off < len) {
+    if (!usb_serial_jtag_ll_txfifo_writable()) {
+      if (esp_timer_get_time() >= deadlineUs) {
+        return;
+      }
+      continue;
+    }
+    const uint32_t chunk = (len - off > 64) ? 64u : static_cast<uint32_t>(len - off);
+    const int wrote = usb_serial_jtag_ll_write_txfifo(p + off, chunk);
+    if (wrote > 0) {
+      off += static_cast<size_t>(wrote);
+      usb_serial_jtag_ll_txfifo_flush();
+    }
+  }
+}
+
+}  // namespace
 
 void setLogSink(LogSinkFn fn) { logSink = fn; }
 
@@ -51,7 +85,7 @@ void logPrintf(const char* level, const char* origin, const char* format, ...) {
   char* c = buf;
   // add timestamp, level and origin
   {
-    unsigned long ms = millis();
+    const unsigned long ms = static_cast<unsigned long>(esp_timer_get_time() / 1000ULL);
     int len = snprintf(c, sizeof(buf), "[%lu] [%s] [%s] ", ms, level, origin);
     // error while writing => return
     if (len < 0) {
@@ -70,9 +104,7 @@ void logPrintf(const char* level, const char* origin, const char* format, ...) {
     }
   }
   va_end(args);
-  if (logSerial) {
-    logSerial.print(buf);
-  }
+  writeUsbSerial(buf, strnlen(buf, sizeof(buf)));
   addToLogRingBuffer(buf);
   // INF and ERR. urgent is ERR only; the sink flushes those and buffers the rest.
   if (logSink && level[0] != 'D') {

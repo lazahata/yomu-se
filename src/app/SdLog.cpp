@@ -2,6 +2,7 @@
 
 #include <HalPowerManager.h>
 #include <HalStorage.h>
+#include <HalTime.h>
 #include <Logging.h>
 
 #include <cstring>

@@ -1,56 +1,207 @@
 #include "network/WifiManager.h"
 
+#include <HalTime.h>
 #include <Logging.h>
-#include <WiFi.h>
+#include <Memory.h>
+#include <esp_event.h>
+#include <esp_netif.h>
+#include <esp_wifi.h>
+#include <lwip/ip4_addr.h>
+#include <nvs_flash.h>
 
 #include <cstdio>
+#include <cstring>
 
 WifiManager wifiManager;
 
+namespace {
+
+esp_netif_t* s_staNetif = nullptr;
+
+bool isFatalDisconnectReason(const uint8_t reason) {
+  switch (reason) {
+    case WIFI_REASON_NO_AP_FOUND:
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_MIC_FAILURE:
+    case WIFI_REASON_AUTH_EXPIRE:
+    case WIFI_REASON_ASSOC_FAIL:
+    case WIFI_REASON_CONNECTION_FAIL:
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+void WifiManager::onEvent(void* arg, const char* base, const int32_t id, void* data) {
+  auto* self = static_cast<WifiManager*>(arg);
+  if (!self) {
+    return;
+  }
+  if (base == WIFI_EVENT) {
+    if (id == WIFI_EVENT_SCAN_DONE) {
+      self->scanRunning = false;
+      self->scanDone = true;
+    } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
+      const auto* ev = static_cast<const wifi_event_sta_disconnected_t*>(data);
+      const uint8_t reason = ev ? ev->reason : 0;
+      self->connected = false;
+      self->ipAddr = 0;
+      self->lastDisconnectReason = reason;
+      if (self->autoReconnect) {
+        (void)esp_wifi_connect();
+      } else if (self->connecting) {
+        if (isFatalDisconnectReason(reason) || self->connectRetries >= 2) {
+          self->connecting = false;
+          self->connectFailed = true;
+        } else {
+          self->connectRetries = static_cast<uint8_t>(self->connectRetries + 1);
+          (void)esp_wifi_connect();
+        }
+      }
+    }
+  } else if (base == IP_EVENT) {
+    if (id == IP_EVENT_STA_GOT_IP) {
+      const auto* ev = static_cast<const ip_event_got_ip_t*>(data);
+      if (ev) {
+        self->ipAddr = ev->ip_info.ip.addr;
+      }
+      self->connected = true;
+      self->connecting = false;
+      self->connectFailed = false;
+    } else if (id == IP_EVENT_STA_LOST_IP) {
+      self->connected = false;
+      self->ipAddr = 0;
+    }
+  }
+}
+
+bool WifiManager::ensureStarted() {
+  if (!initialized) {
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+      (void)nvs_flash_erase();
+      err = nvs_flash_init();
+    }
+    if (err != ESP_OK) {
+      LOG_ERR("WIFI", "nvs_flash_init failed (%d)", static_cast<int>(err));
+      return false;
+    }
+    err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+      LOG_ERR("WIFI", "esp_netif_init failed (%d)", static_cast<int>(err));
+      return false;
+    }
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+      LOG_ERR("WIFI", "event loop create failed (%d)", static_cast<int>(err));
+      return false;
+    }
+    if (!s_staNetif) {
+      s_staNetif = esp_netif_create_default_wifi_sta();
+    }
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    err = esp_wifi_init(&cfg);
+    if (err != ESP_OK) {
+      LOG_ERR("WIFI", "esp_wifi_init failed (%d)", static_cast<int>(err));
+      return false;
+    }
+    (void)esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    (void)esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiManager::onEvent, this);
+    (void)esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &WifiManager::onEvent, this);
+    (void)esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, &WifiManager::onEvent, this);
+    initialized = true;
+  }
+
+  if (!started) {
+    if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK || esp_wifi_start() != ESP_OK) {
+      LOG_ERR("WIFI", "esp_wifi_start failed");
+      return false;
+    }
+    started = true;
+  }
+  return true;
+}
+
 void WifiManager::startScan() {
-  WiFi.persistent(false);
-  WiFi.mode(WIFI_STA);
+  if (!ensureStarted()) {
+    scanRunning = false;
+    scanDone = true;
+    scanFailed = true;
+    return;
+  }
   LOG_INF("WIFI", "Scan starting");
-  WiFi.scanNetworks(true /* async */);
+  scanDone = false;
+  scanFailed = false;
+  scanRunning = true;
+  if (esp_wifi_scan_start(nullptr, false) != ESP_OK) {
+    scanRunning = false;
+    scanDone = true;
+    scanFailed = true;
+  }
 }
 
 bool WifiManager::scanComplete(std::vector<Network>& out) {
-  const int n = WiFi.scanComplete();
-  if (n == WIFI_SCAN_RUNNING) {
+  if (scanRunning || !scanDone) {
     return false;
   }
-  if (n < 0) {
-    LOG_ERR("WIFI", "Scan failed (%d)", n);
+  scanDone = false;
+  if (scanFailed) {
+    scanFailed = false;
+    LOG_ERR("WIFI", "Scan failed");
+    out.clear();
+    return true;
+  }
+
+  uint16_t count = 0;
+  if (esp_wifi_scan_get_ap_num(&count) != ESP_OK) {
     out.clear();
     return true;
   }
 
   out.clear();
-  constexpr int kMaxNetworks = 64;
-  const int capped = n > kMaxNetworks ? kMaxNetworks : n;
-  out.reserve(static_cast<size_t>(capped));
-  for (int i = 0; i < capped; ++i) {
-    Network net;
-    net.ssid = WiFi.SSID(i).c_str();
-    net.rssi = WiFi.RSSI(i);
-    net.encrypted = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
-    // Skip duplicate SSIDs (multiple APs on the same network), keeping the strongest.
-    bool merged = false;
-    for (auto& existing : out) {
-      if (existing.ssid == net.ssid) {
-        if (net.rssi > existing.rssi) {
-          existing.rssi = net.rssi;
-          existing.encrypted = net.encrypted;
+  constexpr uint16_t kMaxNetworks = 64;
+  uint16_t capped = count > kMaxNetworks ? kMaxNetworks : count;
+  if (capped > 0) {
+    auto records = makeUniqueNoThrow<wifi_ap_record_t[]>(capped);
+    if (!records) {
+      (void)esp_wifi_clear_ap_list();
+      LOG_ERR("WIFI", "OOM: scan records");
+      return true;
+    }
+    if (esp_wifi_scan_get_ap_records(&capped, records.get()) != ESP_OK) {
+      LOG_ERR("WIFI", "Scan get records failed");
+      return true;
+    }
+    out.reserve(capped);
+    for (uint16_t i = 0; i < capped; ++i) {
+      Network net;
+      const char* rawSsid = reinterpret_cast<const char*>(records[i].ssid);
+      net.ssid.assign(rawSsid, strnlen(rawSsid, sizeof(records[i].ssid)));
+      net.rssi = records[i].rssi;
+      net.encrypted = records[i].authmode != WIFI_AUTH_OPEN;
+      // Skip duplicate SSIDs (multiple APs on the same network), keeping the strongest.
+      bool merged = false;
+      for (auto& existing : out) {
+        if (existing.ssid == net.ssid) {
+          if (net.rssi > existing.rssi) {
+            existing.rssi = net.rssi;
+            existing.encrypted = net.encrypted;
+          }
+          merged = true;
+          break;
         }
-        merged = true;
-        break;
+      }
+      if (!merged && !net.ssid.empty()) {
+        out.push_back(std::move(net));
       }
     }
-    if (!merged && !net.ssid.empty()) {
-      out.push_back(net);
-    }
   }
-  WiFi.scanDelete();
   LOG_INF("WIFI", "Scan complete: %u network(s)", static_cast<unsigned>(out.size()));
   return true;
 }
@@ -61,69 +212,144 @@ void WifiManager::connect(const char* ssid, const char* password, const unsigned
     connectFailed = true;
     return;
   }
-  connectFailed = false;
-  LOG_INF("WIFI", "Connecting to '%s'", ssid);
-  WiFi.persistent(false);  // Credentials live in WifiCredentialStore, not NVS.
-  WiFi.setAutoReconnect(false);
-  WiFi.mode(WIFI_STA);
-  // Abort any prior connect attempt first. Without this, retrying right
-  // after a timeout (the underlying esp-idf driver may still be mid-connect)
-  // makes WiFi.begin() fail immediately with "sta is connecting, cannot set
-  // config", which then times out again — an unrecoverable retry loop.
-  WiFi.disconnect();
-  if (password && password[0] != '\0') {
-    WiFi.begin(ssid, password);
-  } else {
-    WiFi.begin(ssid);
+  if (!ensureStarted()) {
+    connectFailed = true;
+    return;
   }
+  autoReconnect = false;
+  connecting = false;
+  connected = false;
+  connectFailed = false;
+  connectRetries = 0;
+  lastDisconnectReason = 0;
+  ipAddr = 0;
+  currentSsid = ssid;
+
+  LOG_INF("WIFI", "Connecting to '%s'", ssid);
+  // Abort any prior connect attempt before updating config.
+  (void)esp_wifi_disconnect();
+
+  wifi_config_t cfg{};
+  const size_t ssidLen = strnlen(ssid, sizeof(cfg.sta.ssid));
+  memcpy(cfg.sta.ssid, ssid, ssidLen);
+  const bool hasPass = password && password[0] != '\0';
+  if (hasPass) {
+    const size_t passLen = strnlen(password, sizeof(cfg.sta.password));
+    memcpy(cfg.sta.password, password, passLen);
+    cfg.sta.threshold.authmode = WIFI_AUTH_WEP;
+  } else {
+    cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+  }
+  cfg.sta.pmf_cfg.capable = true;
+  cfg.sta.pmf_cfg.required = false;
+
+  if (esp_wifi_set_config(WIFI_IF_STA, &cfg) != ESP_OK) {
+    LOG_ERR("WIFI", "esp_wifi_set_config failed");
+    connectFailed = true;
+    return;
+  }
+  connecting = true;
   connectStartMs = millis();
   connectTimeoutMs = timeoutMs == 0 ? kConnectTimeoutMs : timeoutMs;
+  if (esp_wifi_connect() != ESP_OK) {
+    connecting = false;
+    connectFailed = true;
+    LOG_ERR("WIFI", "esp_wifi_connect failed");
+  }
 }
 
-void WifiManager::abortConnect() { WiFi.disconnect(); }
+void WifiManager::abortConnect() {
+  autoReconnect = false;
+  connecting = false;
+  if (started) {
+    (void)esp_wifi_disconnect();
+  }
+}
 
 WifiManager::ConnectState WifiManager::pollConnect() {
-  if (connectFailed) {
-    return ConnectState::Failed;
-  }
-  const wl_status_t status = WiFi.status();
-  if (status == WL_CONNECTED) {
+  if (connected) {
     // Disable STA modem-sleep: its periodic radio naps add real latency to
-    // every received packet and are a well-known ESP32 throughput killer,
-    // especially for sustained transfers like ours.
-    WiFi.setSleep(false);
-    LOG_INF("WIFI", "Connected, ip=%s", WiFi.localIP().toString().c_str());
+    // every received packet and hurt sustained transfer throughput.
+    (void)esp_wifi_set_ps(WIFI_PS_NONE);
+    LOG_INF("WIFI", "Connected, ip=%s", localIp().c_str());
     return ConnectState::Connected;
   }
-  // Wrong password typically lands here instead of waiting out the timeout.
-  if (status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL) {
-    LOG_ERR("WIFI", "Connect failed (status=%d)", static_cast<int>(status));
-    WiFi.disconnect();
+  if (connectFailed) {
+    LOG_ERR("WIFI", "Connect failed (reason=%u)", static_cast<unsigned>(lastDisconnectReason));
+    if (started) {
+      (void)esp_wifi_disconnect();
+    }
     return ConnectState::Failed;
   }
   if (millis() - connectStartMs > connectTimeoutMs) {
-    LOG_ERR("WIFI", "Connect timed out (status=%d)", static_cast<int>(status));
-    // Abort the stuck attempt so a subsequent connect() doesn't immediately
-    // fail with "sta is connecting, cannot set config".
-    WiFi.disconnect();
+    LOG_ERR("WIFI", "Connect timed out (reason=%u)", static_cast<unsigned>(lastDisconnectReason));
+    connecting = false;
+    if (started) {
+      (void)esp_wifi_disconnect();
+    }
     return ConnectState::Failed;
   }
   return ConnectState::Connecting;
 }
 
 void WifiManager::prepareForTransfer() {
-  WiFi.setSleep(false);
-  WiFi.setAutoReconnect(true);
+  if (!started) {
+    return;
+  }
+  (void)esp_wifi_set_ps(WIFI_PS_NONE);
+  autoReconnect = true;
   // Dial back from 19.5 dBm max PA bursts on battery so the 3.3V rail and
-  // shared SPI SD bus stay clean during sustained writes.
-  WiFi.setTxPower(WIFI_POWER_15dBm);
+  // shared SPI SD bus stay clean during sustained writes (60 = 15 dBm in 0.25 dBm steps).
+  (void)esp_wifi_set_max_tx_power(60);
 }
 
-bool WifiManager::isConnected() const { return WiFi.status() == WL_CONNECTED; }
-int WifiManager::rssi() const { return WiFi.RSSI(); }
-std::string WifiManager::localIp() const { return WiFi.localIP().toString().c_str(); }
+bool WifiManager::isActive() const { return started; }
+
+bool WifiManager::isConnected() const { return connected; }
+
+int WifiManager::statusCode() const {
+  if (connected) {
+    return 3;  // connected
+  }
+  if (connecting) {
+    return 0;  // connecting
+  }
+  return 6;  // disconnected
+}
+
+int WifiManager::rssi() const {
+  if (!connected) {
+    return 0;
+  }
+  wifi_ap_record_t ap{};
+  if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+    return 0;
+  }
+  return ap.rssi;
+}
+
+std::string WifiManager::localIp() const {
+  const uint32_t addr = ipAddr;
+  if (addr == 0) {
+    return "0.0.0.0";
+  }
+  ip4_addr_t ip{addr};
+  char buf[16];
+  ip4addr_ntoa_r(&ip, buf, sizeof(buf));
+  return buf;
+}
+
+std::string WifiManager::connectedSsid() const { return connected ? currentSsid : std::string(); }
 
 void WifiManager::disconnect() {
-  WiFi.disconnect(true /* wifioff */);
-  WiFi.mode(WIFI_OFF);
+  autoReconnect = false;
+  connecting = false;
+  connected = false;
+  ipAddr = 0;
+  if (started) {
+    (void)esp_wifi_disconnect();
+    (void)esp_wifi_stop();
+    (void)esp_wifi_set_mode(WIFI_MODE_NULL);
+    started = false;
+  }
 }

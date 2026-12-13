@@ -1,4 +1,3 @@
-#include <Arduino.h>
 #include <Gfx.h>
 #include <HalClock.h>
 #include <HalDisplay.h>
@@ -7,12 +6,14 @@
 #include <HalStorage.h>
 #include <HalSystem.h>
 #include <HalTiltSensor.h>
+#include <HalTime.h>
 #include <Logging.h>
-#include <WiFi.h>
 #include <X3Pins.h>
 #include <Xtc.h>
 #include <builtinFonts/all.h>
 #include <esp_ota_ops.h>
+#include <esp_system.h>
+#include <esp_task_wdt.h>
 
 #include "app/MappedInput.h"
 #include "app/Power.h"
@@ -73,15 +74,8 @@ static void setupDisplayAndFonts() {
   gfx.setFallbackFont(&uiJpFont);
 }
 
-void setup() {
-#ifdef ENABLE_SERIAL_LOG
-  logSerial.begin(115200);
-#if LOG_SERIAL_HAS_TX_TIMEOUT
-  logSerial.setTxTimeoutMs(1);
-#endif
-#endif
-
-  WiFi.mode(WIFI_OFF);
+static void appSetup() {
+  (void)esp_task_wdt_add(nullptr);
 
   HalSystem::begin();
   gpio.begin();
@@ -181,7 +175,8 @@ void setup() {
   }
 }
 
-void loop() {
+static void appLoop() {
+  feedLoopWDT();
   mappedInput.update();
   // Release after wake hold was already ignored by isShortPowerRelease() inside
   // mappedInput.update(), so clear the flag without dropping other queued keys.
@@ -196,4 +191,11 @@ void loop() {
   screenManager.loop();
   sdlog::poll();
   power::idleDelay();
+}
+
+extern "C" void app_main(void) {
+  appSetup();
+  for (;;) {
+    appLoop();
+  }
 }

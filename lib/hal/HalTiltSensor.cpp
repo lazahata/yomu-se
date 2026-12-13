@@ -1,5 +1,6 @@
 #include "HalTiltSensor.h"
 
+#include <HalTime.h>
 #include <Logging.h>
 
 #include <cmath>

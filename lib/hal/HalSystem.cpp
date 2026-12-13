@@ -1,8 +1,9 @@
 #include "HalSystem.h"
 
+#include <esp_attr.h>
+#include <esp_system.h>
 #include <string>
 
-#include "Arduino.h"
 #include "HalStorage.h"
 #include "Logging.h"
 #include "esp_debug_helpers.h"

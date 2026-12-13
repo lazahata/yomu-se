@@ -1,7 +1,7 @@
 #include "screens/FileTransferScreen.h"
 
-#include <Arduino.h>
 #include <Gfx.h>
+#include <HalTime.h>
 #include <Logging.h>
 
 #include <cstdio>

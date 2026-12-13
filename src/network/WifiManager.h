@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-// Thin wrapper over Arduino WiFi.h for STA-only join. No AP/hotspot mode.
+// Thin wrapper over ESP-IDF esp_wifi for STA-only join. No AP/hotspot mode.
 class WifiManager {
  public:
   struct Network {
@@ -32,15 +32,33 @@ class WifiManager {
   // Configures radio for sustained HTTP transfers (no modem-sleep, reconnect
   // enabled, 15 dBm TX power to keep the shared SD rail clean).
   void prepareForTransfer();
+  bool isActive() const;
   bool isConnected() const;
+  int statusCode() const;
   int rssi() const;
   std::string localIp() const;
+  std::string connectedSsid() const;
   void disconnect();
 
  private:
+  bool ensureStarted();
+  static void onEvent(void* arg, const char* base, int32_t id, void* data);
+
   unsigned long connectStartMs = 0;
   unsigned long connectTimeoutMs = kConnectTimeoutMs;
-  bool connectFailed = false;
+  bool started = false;
+  bool initialized = false;
+  volatile bool scanRunning = false;
+  volatile bool scanDone = false;
+  volatile bool scanFailed = false;
+  volatile bool connecting = false;
+  volatile bool connected = false;
+  volatile bool connectFailed = false;
+  volatile bool autoReconnect = false;
+  volatile uint8_t connectRetries = 0;
+  volatile uint8_t lastDisconnectReason = 0;
+  volatile uint32_t ipAddr = 0;
+  std::string currentSsid;
 };
 
 extern WifiManager wifiManager;

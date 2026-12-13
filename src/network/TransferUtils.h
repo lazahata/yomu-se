@@ -1,12 +1,8 @@
 #pragma once
 
-#include <WString.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <string>
-
-class NetworkClient;
 
 namespace xfer {
 
@@ -29,7 +25,7 @@ std::string metaFor(const std::string& dest);
 std::string metaTmpFor(const std::string& dest);
 void removeUploadArtifacts(const std::string& dest);
 
-bool parseU64Strict(const String& text, uint64_t* out);
+bool parseU64Strict(const std::string& text, uint64_t* out);
 
 // CRC-32/ISO-HDLC backed by ESP32 ROM (saves 1 KB static DRAM).
 // Residue starts at 0xFFFFFFFF; finalized value is crc32Finish(residue).
@@ -47,7 +43,7 @@ struct RadioSnap {
 };
 RadioSnap radioSnap();
 
-bool writeAll(NetworkClient& client, const uint8_t* data, size_t len);
+bool writeAll(int fd, const uint8_t* data, size_t len);
 bool deleteDirContents(const char* path, int depth = 0);
 
 }  // namespace xfer

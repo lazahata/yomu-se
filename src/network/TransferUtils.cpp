@@ -1,21 +1,23 @@
 #include "network/TransferUtils.h"
 
-#include <Arduino.h>
 #include <HalGPIO.h>
 #include <HalStorage.h>
+#include <HalTime.h>
 #include <Logging.h>
 #include <Memory.h>
-#include <NetworkClient.h>
-#include <WiFi.h>
+#include <esp_heap_caps.h>
 #include <esp_rom_crc.h>
+#include <lwip/sockets.h>
 
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <vector>
 
 #include "app/BookProgress.h"
+#include "network/WifiManager.h"
 
 namespace xfer {
 
@@ -264,8 +266,8 @@ void removeUploadArtifacts(const std::string& dest) {
   Storage.remove(partialFor(dest).c_str());
 }
 
-bool parseU64Strict(const String& text, uint64_t* out) {
-  if (text.isEmpty() || !out) {
+bool parseU64Strict(const std::string& text, uint64_t* out) {
+  if (text.empty() || !out) {
     return false;
   }
   const char* s = text.c_str();
@@ -329,21 +331,24 @@ void pumpNetwork() {
 }
 
 RadioSnap radioSnap() {
-  return RadioSnap{static_cast<int>(WiFi.status()), WiFi.RSSI(), gpio.isUsbConnected() ? 1 : 0,
-                   static_cast<unsigned>(ESP.getFreeHeap())};
+  return RadioSnap{wifiManager.statusCode(), wifiManager.rssi(), gpio.isUsbConnected() ? 1 : 0,
+                   static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT))};
 }
 
-bool writeAll(NetworkClient& client, const uint8_t* data, const size_t len) {
+bool writeAll(const int fd, const uint8_t* data, const size_t len) {
+  if (fd < 0) {
+    return false;
+  }
   size_t off = 0;
   while (off < len) {
-    if (!client.connected()) {
+    const int n = send(fd, data + off, len - off, 0);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
       return false;
     }
-    const size_t n = client.write(data + off, len - off);
-    if (n == 0) {
-      return false;
-    }
-    off += n;
+    off += static_cast<size_t>(n);
     pumpNetwork();
   }
   return true;

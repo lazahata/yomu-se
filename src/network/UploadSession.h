@@ -8,7 +8,7 @@
 
 #include "network/WritePacer.h"
 
-class WebServer;
+class HttpServer;
 
 // Resumable chunked upload session for FileTransferServer.
 //
@@ -19,7 +19,7 @@ class WebServer;
 class UploadSession {
  public:
   // Registers /api/upload/* routes and the raw chunk handler on `server`.
-  bool attach(WebServer& server);
+  bool attach(HttpServer& server);
   void stop();
 
   bool conflictsWith(const std::string& normPath) const;
@@ -51,9 +51,7 @@ class UploadSession {
     std::string body;
   } chunk;
 
-  class ChunkHandler;
-
-  WebServer* server = nullptr;
+  HttpServer* server = nullptr;
   WritePacer pacer;
   uint32_t nextUploadId = 1;
   uint32_t lastCommittedId = 0;

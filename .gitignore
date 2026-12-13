@@ -14,8 +14,8 @@ build
 platformio.local.ini
 /managed_components
 /.dummy
-/CMakeLists.txt
 /dependencies.lock
-/sdkconfig.*
+/sdkconfig.x3
+/sdkconfig.x3.old
 .claude/*
 *.generated.h

@@ -1,16 +1,19 @@
 #include "network/ClockSync.h"
 
 #include <HalClock.h>
+#include <HalTime.h>
 #include <Logging.h>
-#include <WiFi.h>
-#include <WiFiClient.h>
 #include <esp_sntp.h>
+#include <lwip/netdb.h>
+#include <lwip/sockets.h>
 #include <time.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include "app/Settings.h"
+#include "network/WifiManager.h"
 
 namespace {
 bool secondsToBiased(const int seconds, uint8_t& out) {
@@ -98,16 +101,40 @@ bool httpGetBody(const HttpEndpoint& ep, char* buf, const size_t bufSize) {
     return false;
   }
 
-  WiFiClient client;
-  if (!client.connect(ep.host, 80, 3000)) {
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* res = nullptr;
+  if (getaddrinfo(ep.host, "80", &hints, &res) != 0 || !res) {
+    LOG_ERR("CLK", "DNS %s failed", ep.host);
+    return false;
+  }
+
+  const int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+  if (fd < 0) {
+    freeaddrinfo(res);
+    return false;
+  }
+
+  const timeval tv{3, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+  if (connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+    freeaddrinfo(res);
+    close(fd);
     LOG_ERR("CLK", "Connect %s:80 failed", ep.host);
     return false;
   }
-  client.print("GET ");
-  client.print(ep.path);
-  client.print(" HTTP/1.0\r\nHost: ");
-  client.print(ep.host);
-  client.print("\r\nConnection: close\r\n\r\n");
+  freeaddrinfo(res);
+
+  char req[192];
+  const int reqLen =
+      snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n", ep.path, ep.host);
+  if (reqLen <= 0 || static_cast<size_t>(reqLen) >= sizeof(req) || send(fd, req, reqLen, 0) != reqLen) {
+    close(fd);
+    return false;
+  }
 
   char line[160];
   size_t lineLen = 0;
@@ -116,46 +143,50 @@ bool httpGetBody(const HttpEndpoint& ep, char* buf, const size_t bufSize) {
   bool inHeader = true;
   size_t bodyLen = 0;
   buf[0] = '\0';
+
   const unsigned long startMs = millis();
-  while ((client.connected() || client.available()) && (millis() - startMs) < 4000) {
-    if (!client.available()) {
-      delay(10);
-      continue;
-    }
-    const int c = client.read();
-    if (c < 0) {
+  uint8_t chunk[128];
+  while ((millis() - startMs) < 4000) {
+    const int n = recv(fd, chunk, sizeof(chunk), 0);
+    if (n <= 0) {
       break;
     }
-    if (inHeader) {
-      if (c == '\r') {
-        continue;
-      }
-      if (c == '\n') {
-        line[lineLen] = '\0';
-        if (lineLen == 0 && !lineOverflow) {
-          inHeader = false;
-        } else if (status < 0 && !lineOverflow && strncmp(line, "HTTP/", 5) == 0) {
-          const char* sp = strchr(line, ' ');
-          status = sp ? atoi(sp + 1) : -1;
+    for (int i = 0; i < n; ++i) {
+      const char c = static_cast<char>(chunk[i]);
+      if (inHeader) {
+        if (c == '\r') {
+          continue;
         }
-        lineLen = 0;
-        lineOverflow = false;
+        if (c == '\n') {
+          line[lineLen] = '\0';
+          if (lineLen == 0 && !lineOverflow) {
+            inHeader = false;
+          } else if (status < 0 && !lineOverflow && strncmp(line, "HTTP/", 5) == 0) {
+            const char* sp = strchr(line, ' ');
+            status = sp ? atoi(sp + 1) : -1;
+          }
+          lineLen = 0;
+          lineOverflow = false;
+          continue;
+        }
+        if (lineLen + 1 < sizeof(line)) {
+          line[lineLen++] = c;
+        } else {
+          lineOverflow = true;
+        }
         continue;
       }
-      if (lineLen + 1 < sizeof(line)) {
-        line[lineLen++] = static_cast<char>(c);
-      } else {
-        lineOverflow = true;
+      if (bodyLen + 1 >= bufSize) {
+        break;
       }
-      continue;
+      buf[bodyLen++] = c;
+      buf[bodyLen] = '\0';
     }
-    if (bodyLen + 1 >= bufSize) {
+    if (!inHeader && bodyLen + 1 >= bufSize) {
       break;
     }
-    buf[bodyLen++] = static_cast<char>(c);
-    buf[bodyLen] = '\0';
   }
-  client.stop();
+  close(fd);
   if (status != 200 || bodyLen == 0) {
     LOG_ERR("CLK", "GET http://%s%s -> %d (%u bytes)", ep.host, ep.path, status, static_cast<unsigned>(bodyLen));
     return false;
@@ -181,11 +212,12 @@ bool fetchTimezoneOffset(uint8_t& out) {
   LOG_ERR("CLK", "Timezone lookup failed");
   return false;
 }
+
 bool syncRtcFromNtp() {
   if (!halClock.isAvailable()) {
     return false;
   }
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!wifiManager.isConnected()) {
     LOG_ERR("CLK", "WiFi not connected, cannot sync NTP");
     return false;
   }
@@ -193,10 +225,15 @@ bool syncRtcFromNtp() {
   LOG_INF("CLK", "Starting NTP sync...");
   esp_sntp_stop();
   sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
-  configTzTime("UTC0", "pool.ntp.org", "time.nist.gov");
+  setenv("TZ", "UTC0", 1);
+  tzset();
+  esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+  esp_sntp_setservername(0, "pool.ntp.org");
+  esp_sntp_setservername(1, "time.nist.gov");
+  esp_sntp_init();
 
   for (int i = 0; i < 50; ++i) {
-    if (WiFi.status() != WL_CONNECTED) {
+    if (!wifiManager.isConnected()) {
       LOG_ERR("CLK", "WiFi dropped during NTP sync");
       esp_sntp_stop();
       return false;
@@ -224,6 +261,7 @@ bool syncRtcFromNtp() {
       return ok;
     }
     delay(100);
+    feedLoopWDT();
   }
 
   LOG_ERR("CLK", "NTP sync timed out");
@@ -233,7 +271,7 @@ bool syncRtcFromNtp() {
 }  // namespace
 
 void ClockSync::onWifiConnected() {
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!wifiManager.isConnected()) {
     return;
   }
 

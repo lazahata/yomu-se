@@ -1,7 +1,7 @@
 #include "update/SdUpdate.h"
 
-#include <Arduino.h>
 #include <HalStorage.h>
+#include <HalTime.h>
 #include <Logging.h>
 #include <Memory.h>
 #include <esp_app_desc.h>
