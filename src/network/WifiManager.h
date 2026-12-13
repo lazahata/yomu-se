@@ -51,6 +51,7 @@ class WifiManager {
   volatile bool scanRunning = false;
   volatile bool scanDone = false;
   volatile bool scanFailed = false;
+  volatile uint32_t scanStatus = 0;
   volatile bool connecting = false;
   volatile bool connected = false;
   volatile bool connectFailed = false;

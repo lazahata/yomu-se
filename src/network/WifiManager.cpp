@@ -7,6 +7,7 @@
 #include <esp_netif.h>
 #include <esp_wifi.h>
 #include <lwip/ip4_addr.h>
+#include <nvs_flash.h>
 
 #include <cstdio>
 #include <cstring>
@@ -44,6 +45,11 @@ void WifiManager::onEvent(void* arg, const char* base, const int32_t id, void* d
   }
   if (base == WIFI_EVENT) {
     if (id == WIFI_EVENT_SCAN_DONE) {
+      const auto* ev = static_cast<const wifi_event_sta_scan_done_t*>(data);
+      self->scanStatus = ev ? ev->status : 0;
+      if (self->scanStatus != 0) {
+        self->scanFailed = true;
+      }
       self->scanRunning = false;
       self->scanDone = true;
     } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -82,7 +88,16 @@ void WifiManager::onEvent(void* arg, const char* base, const int32_t id, void* d
 
 bool WifiManager::ensureStarted() {
   if (!initialized) {
-    esp_err_t err = esp_netif_init();
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+      (void)nvs_flash_erase();
+      err = nvs_flash_init();
+    }
+    if (err != ESP_OK) {
+      LOG_ERR("WIFI", "nvs_flash_init failed (%d)", static_cast<int>(err));
+      return false;
+    }
+    err = esp_netif_init();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
       LOG_ERR("WIFI", "esp_netif_init failed (%d)", static_cast<int>(err));
       return false;
@@ -109,8 +124,14 @@ bool WifiManager::ensureStarted() {
   }
 
   if (!started) {
-    if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK || esp_wifi_start() != ESP_OK) {
-      LOG_ERR("WIFI", "esp_wifi_start failed");
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) {
+      LOG_ERR("WIFI", "esp_wifi_set_mode failed (%d)", static_cast<int>(err));
+      return false;
+    }
+    err = esp_wifi_start();
+    if (err != ESP_OK) {
+      LOG_ERR("WIFI", "esp_wifi_start failed (%d)", static_cast<int>(err));
       return false;
     }
     started = true;
@@ -128,8 +149,15 @@ void WifiManager::startScan() {
   LOG_INF("WIFI", "Scan starting");
   scanDone = false;
   scanFailed = false;
+  scanStatus = 0;
   scanRunning = true;
-  if (esp_wifi_scan_start(nullptr, false) != ESP_OK) {
+  wifi_scan_config_t cfg{};
+  cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+  cfg.scan_time.active.min = 100;
+  cfg.scan_time.active.max = 300;
+  const esp_err_t err = esp_wifi_scan_start(&cfg, false);
+  if (err != ESP_OK) {
+    LOG_ERR("WIFI", "esp_wifi_scan_start failed (%d)", static_cast<int>(err));
     scanRunning = false;
     scanDone = true;
     scanFailed = true;
@@ -143,13 +171,15 @@ bool WifiManager::scanComplete(std::vector<Network>& out) {
   scanDone = false;
   if (scanFailed) {
     scanFailed = false;
-    LOG_ERR("WIFI", "Scan failed");
+    LOG_ERR("WIFI", "Scan failed (status=%lu)", static_cast<unsigned long>(scanStatus));
     out.clear();
     return true;
   }
 
   uint16_t count = 0;
-  if (esp_wifi_scan_get_ap_num(&count) != ESP_OK) {
+  const esp_err_t numErr = esp_wifi_scan_get_ap_num(&count);
+  if (numErr != ESP_OK) {
+    LOG_ERR("WIFI", "Scan get num failed (%d)", static_cast<int>(numErr));
     out.clear();
     return true;
   }
@@ -164,8 +194,10 @@ bool WifiManager::scanComplete(std::vector<Network>& out) {
       LOG_ERR("WIFI", "OOM: scan records");
       return true;
     }
-    if (esp_wifi_scan_get_ap_records(&capped, records.get()) != ESP_OK) {
-      LOG_ERR("WIFI", "Scan get records failed");
+    const esp_err_t recErr = esp_wifi_scan_get_ap_records(&capped, records.get());
+    if (recErr != ESP_OK) {
+      (void)esp_wifi_clear_ap_list();
+      LOG_ERR("WIFI", "Scan get records failed (%d)", static_cast<int>(recErr));
       return true;
     }
     out.reserve(capped);
