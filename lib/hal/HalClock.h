@@ -4,22 +4,11 @@
 
 class HalClock {
  public:
-  struct DateTime {
-    uint16_t year = 2000;
-    uint8_t month = 1;
-    uint8_t day = 1;
-    uint8_t hour = 0;
-    uint8_t minute = 0;
-    uint8_t second = 0;
-    uint8_t weekday = 0;
-  };
-
   void begin();
   bool isAvailable() const { return _available; }
 
-  // Full UTC wall time from the DS3231. False if missing or oscillator stopped.
-  bool nowUtc(DateTime& dt) const;
-  bool setUtc(const DateTime& dt);
+  // Set UTC time on the DS3231 (24-hour clock) and clear its OSF flag.
+  bool setUtc(uint8_t hour, uint8_t minute, uint8_t second);
 
   // Local hour (0-23) and minute. Offset is biased quarter-hours: 48 = UTC+0,
   // 0 = UTC-12, 104 = UTC+14.

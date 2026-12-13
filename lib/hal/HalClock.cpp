@@ -12,6 +12,7 @@ namespace {
 
 // DS3231 register map.
 constexpr uint8_t kRegTime = 0x00;
+constexpr uint8_t kRegMin = 0x01;
 constexpr uint8_t kRegControl = 0x0E;
 constexpr uint8_t kRegStatus = 0x0F;
 constexpr uint8_t kControlIntcn = 0x04;
@@ -38,49 +39,11 @@ void HalClock::begin() {
   LOG_INF("CLK", _available ? "DS3231 RTC found" : "RTC not found");
 }
 
-bool HalClock::nowUtc(DateTime& out) const {
-  if (!_available) {
+bool HalClock::setUtc(const uint8_t hour, const uint8_t minute, const uint8_t second) {
+  if (!_available || hour > 23 || minute > 59 || second > 59) {
     return false;
   }
-  uint8_t status = 0;
-  if (!x3i2c::readRegs(x3::kAddrDs3231, kRegStatus, &status, 1) || (status & kStatusOsf)) {
-    return false;
-  }
-  uint8_t raw[7] = {};
-  if (!x3i2c::readRegs(x3::kAddrDs3231, kRegTime, raw, sizeof(raw))) {
-    return false;
-  }
-  out.second = bcdToDec(raw[0] & 0x7Fu);
-  out.minute = bcdToDec(raw[1] & 0x7Fu);
-  if (raw[2] & 0x40u) {
-    uint8_t h12 = bcdToDec(raw[2] & 0x1Fu);
-    if (h12 == 12) {
-      h12 = 0;
-    }
-    out.hour = static_cast<uint8_t>((raw[2] & 0x20u) ? h12 + 12 : h12);
-  } else {
-    out.hour = bcdToDec(raw[2] & 0x3Fu);
-  }
-  out.weekday = bcdToDec(raw[3] & 0x07u) % 7u;
-  out.day = bcdToDec(raw[4] & 0x3Fu);
-  out.month = bcdToDec(raw[5] & 0x1Fu);
-  out.year = static_cast<uint16_t>(2000 + bcdToDec(raw[6]));
-  return true;
-}
-
-bool HalClock::setUtc(const DateTime& dt) {
-  if (!_available) {
-    return false;
-  }
-  const uint8_t raw[7] = {
-      decToBcd(dt.second),
-      decToBcd(dt.minute),
-      decToBcd(dt.hour),
-      decToBcd(dt.weekday == 0 ? 7 : dt.weekday),
-      decToBcd(dt.day),
-      decToBcd(dt.month),
-      decToBcd(static_cast<uint8_t>(dt.year % 100)),
-  };
+  const uint8_t raw[3] = {decToBcd(second), decToBcd(minute), decToBcd(hour)};
   if (!x3i2c::writeRegs(x3::kAddrDs3231, kRegTime, raw, sizeof(raw))) {
     return false;
   }
@@ -89,8 +52,8 @@ bool HalClock::setUtc(const DateTime& dt) {
     x3i2c::writeReg(x3::kAddrDs3231, kRegStatus, static_cast<uint8_t>(status & ~kStatusOsf));
   }
   _lastPollMs = 0;
-  _cachedHour = dt.hour;
-  _cachedMinute = dt.minute;
+  _cachedHour = hour;
+  _cachedMinute = minute;
   _hasCachedTime = true;
   return true;
 }
@@ -106,8 +69,10 @@ bool HalClock::getTime(uint8_t& hour, uint8_t& minute) const {
     return true;
   }
 
-  DateTime dt;
-  if (!nowUtc(dt)) {
+  uint8_t status = 0;
+  uint8_t raw[2] = {};
+  if (!x3i2c::readRegs(x3::kAddrDs3231, kRegStatus, &status, 1) || (status & kStatusOsf) ||
+      !x3i2c::readRegs(x3::kAddrDs3231, kRegMin, raw, sizeof(raw))) {
     if (!_hasCachedTime) {
       return false;
     }
@@ -116,8 +81,16 @@ bool HalClock::getTime(uint8_t& hour, uint8_t& minute) const {
     minute = _cachedMinute;
     return true;
   }
-  _cachedHour = dt.hour;
-  _cachedMinute = dt.minute;
+  _cachedMinute = bcdToDec(raw[0] & 0x7Fu);
+  if (raw[1] & 0x40u) {
+    uint8_t h12 = bcdToDec(raw[1] & 0x1Fu);
+    if (h12 == 12) {
+      h12 = 0;
+    }
+    _cachedHour = static_cast<uint8_t>((raw[1] & 0x20u) ? h12 + 12 : h12);
+  } else {
+    _cachedHour = bcdToDec(raw[1] & 0x3Fu);
+  }
   _lastPollMs = now;
   _hasCachedTime = true;
   hour = _cachedHour;

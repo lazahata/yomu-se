@@ -8,7 +8,6 @@
 #include <Memory.h>
 #include <esp_heap_caps.h>
 #include <mdns.h>
-#include <time.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -24,10 +23,6 @@
 
 namespace {
 constexpr size_t kMaxListEntries = 256;
-// DS3231 stores two-digit years (2000-2099); accept 2020-01-01 .. 2099-12-31 UTC.
-constexpr uint64_t kMinEpochSec = 1577836800ULL;
-constexpr uint64_t kMaxEpochSec = 4102444799ULL;
-static_assert(sizeof(time_t) >= 8, "64-bit time_t required for kMaxEpochSec");
 }  // namespace
 
 FileTransferServer::FileTransferServer() = default;
@@ -135,33 +130,24 @@ void FileTransferServer::handleStatus() const {
 }
 
 void FileTransferServer::handleTime() {
-  const bool hasEpoch = server->hasArg("epoch");
+  const bool hasTime = server->hasArg("h") || server->hasArg("m") || server->hasArg("s");
   const bool hasOffset = server->hasArg("offsetQ");
-  if (!hasEpoch && !hasOffset) {
-    sendJson(400, "{\"ok\":false,\"error\":\"Missing epoch or offsetQ\"}");
+  if (!hasTime && !hasOffset) {
+    sendJson(400, "{\"ok\":false,\"error\":\"Missing time or offsetQ\"}");
     return;
   }
 
-  HalClock::DateTime dt{};
-  if (hasEpoch) {
-    uint64_t epoch = 0;
-    if (!xfer::parseU64Strict(server->arg("epoch"), &epoch) || epoch < kMinEpochSec || epoch > kMaxEpochSec) {
-      sendJson(400, "{\"ok\":false,\"error\":\"Invalid epoch\"}");
+  uint64_t hour = 0;
+  uint64_t minute = 0;
+  uint64_t second = 0;
+  if (hasTime) {
+    if (!server->hasArg("h") || !server->hasArg("m") || !server->hasArg("s") ||
+        !xfer::parseU64Strict(server->arg("h"), &hour) || hour > 23 ||
+        !xfer::parseU64Strict(server->arg("m"), &minute) || minute > 59 ||
+        !xfer::parseU64Strict(server->arg("s"), &second) || second > 59) {
+      sendJson(400, "{\"ok\":false,\"error\":\"Invalid UTC time\"}");
       return;
     }
-    const time_t t = static_cast<time_t>(epoch);
-    struct tm timeinfo {};
-    if (!gmtime_r(&t, &timeinfo)) {
-      sendJson(400, "{\"ok\":false,\"error\":\"Invalid epoch\"}");
-      return;
-    }
-    dt.year = static_cast<uint16_t>(timeinfo.tm_year + 1900);
-    dt.month = static_cast<uint8_t>(timeinfo.tm_mon + 1);
-    dt.day = static_cast<uint8_t>(timeinfo.tm_mday);
-    dt.hour = static_cast<uint8_t>(timeinfo.tm_hour);
-    dt.minute = static_cast<uint8_t>(timeinfo.tm_min);
-    dt.second = static_cast<uint8_t>(timeinfo.tm_sec);
-    dt.weekday = static_cast<uint8_t>(timeinfo.tm_wday);
   }
 
   uint8_t newOffsetQ = settings.clockUtcOffsetQ;
@@ -178,15 +164,15 @@ void FileTransferServer::handleTime() {
   }
 
   bool rtcSet = false;
-  if (hasEpoch) {
+  if (hasTime) {
     if (halClock.isAvailable()) {
-      if (!halClock.setUtc(dt)) {
+      if (!halClock.setUtc(static_cast<uint8_t>(hour), static_cast<uint8_t>(minute), static_cast<uint8_t>(second))) {
         sendJson(500, "{\"ok\":false,\"error\":\"Could not set RTC\"}");
         return;
       }
       rtcSet = true;
-      LOG_INF("XFER", "RTC set to %04u-%02u-%02u %02u:%02u:%02u UTC", dt.year, dt.month, dt.day, dt.hour, dt.minute,
-              dt.second);
+      LOG_INF("XFER", "RTC set to %02u:%02u:%02u UTC", static_cast<unsigned>(hour), static_cast<unsigned>(minute),
+              static_cast<unsigned>(second));
     } else if (!hasOffset) {
       sendJson(503, "{\"ok\":false,\"error\":\"RTC not available\"}");
       return;
@@ -210,7 +196,7 @@ void FileTransferServer::handleTime() {
 
   char json[96];
   snprintf(json, sizeof(json), "{\"ok\":true,\"rtc\":%s,\"utcOffsetQ\":%u}",
-           (hasEpoch ? rtcSet : halClock.isAvailable()) ? "true" : "false",
+           (hasTime ? rtcSet : halClock.isAvailable()) ? "true" : "false",
            static_cast<unsigned>(settings.clockUtcOffsetQ));
   sendJson(200, json);
 }

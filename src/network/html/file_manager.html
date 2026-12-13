@@ -922,7 +922,11 @@ for (let q = 0; q <= 104; q++) {
 
 function syncClock(includeBrowserTz, announce) {
   const now = new Date();
-  const fields = { epoch: Math.round(now.getTime() / 1000) };
+  const fields = {
+    h: now.getUTCHours(),
+    m: now.getUTCMinutes(),
+    s: now.getUTCSeconds()
+  };
   let targetQ = +tzSelect.value;
   if (includeBrowserTz) {
     targetQ = browserOffsetQ();
