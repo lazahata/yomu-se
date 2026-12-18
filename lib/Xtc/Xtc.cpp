@@ -798,7 +798,8 @@ void blitXtgMasked(uint8_t* fb, const uint16_t stride, const uint8_t* src, const
 }
 }  // namespace
 
-bool XtcBook::drawPage(Gfx& gfx, const uint32_t pageIndex, int& pagesUntilFullRefresh, const int refreshFrequency) {
+bool XtcBook::blitPageInternal(Gfx& gfx, const uint32_t pageIndex, bool& prefetched, bool& fullFrame,
+                               unsigned long& blitMs) {
   if (!opened) {
     LOG_ERR("XTC", "drawPage but book is closed");
     error = xtc::Error::FileNotFound;
@@ -828,9 +829,7 @@ bool XtcBook::drawPage(Gfx& gfx, const uint32_t pageIndex, int& pagesUntilFullRe
     return fail(xtc::Error::FileNotFound);
   }
 
-  const bool prefetched = loadedPageIndex == pageIndex && pageBuffer != nullptr;
-  const uint32_t tPage = millis();
-
+  prefetched = loadedPageIndex == pageIndex && pageBuffer != nullptr;
   if (!prefetched) {
     xtc::Error loadErr = loadPageData(pageIndex, page);
     if (loadErr == xtc::Error::ReadError || loadErr == xtc::Error::FileNotFound) {
@@ -847,9 +846,9 @@ bool XtcBook::drawPage(Gfx& gfx, const uint32_t pageIndex, int& pagesUntilFullRe
   const int ox = (gfx.width() - static_cast<int>(page.width)) / 2;
   const int oy = (gfx.height() - static_cast<int>(page.height)) / 2;
   uint8_t* fb = gfx.frameBuffer();
-  const bool fullFrame = fb != nullptr && ox == 0 && oy == 0 && static_cast<int>(page.width) == gfx.width() &&
-                         static_cast<int>(page.height) == gfx.height() && (page.width % 8) == 0 &&
-                         (page.height % 8) == 0 && gfx.stride() == static_cast<uint16_t>(page.height / 8);
+  fullFrame = fb != nullptr && ox == 0 && oy == 0 && static_cast<int>(page.width) == gfx.width() &&
+              static_cast<int>(page.height) == gfx.height() && (page.width % 8) == 0 &&
+              (page.height % 8) == 0 && gfx.stride() == static_cast<uint16_t>(page.height / 8);
 
   const uint32_t tBlit = millis();
   if (fullFrame) {
@@ -858,7 +857,26 @@ bool XtcBook::drawPage(Gfx& gfx, const uint32_t pageIndex, int& pagesUntilFullRe
     gfx.clear(false);
     blitXtgMasked(fb, gfx.stride(), pageBuffer, page.width, page.height, ox, oy);
   }
-  const unsigned long blitMs = static_cast<unsigned long>(millis() - tBlit);
+  blitMs = static_cast<unsigned long>(millis() - tBlit);
+  error = xtc::Error::Ok;
+  return true;
+}
+
+bool XtcBook::blitPage(Gfx& gfx, const uint32_t pageIndex) {
+  bool prefetched = false;
+  bool fullFrame = false;
+  unsigned long blitMs = 0;
+  return blitPageInternal(gfx, pageIndex, prefetched, fullFrame, blitMs);
+}
+
+bool XtcBook::drawPage(Gfx& gfx, const uint32_t pageIndex, int& pagesUntilFullRefresh, const int refreshFrequency) {
+  const uint32_t tPage = millis();
+  bool prefetched = false;
+  bool fullFrame = false;
+  unsigned long blitMs = 0;
+  if (!blitPageInternal(gfx, pageIndex, prefetched, fullFrame, blitMs)) {
+    return false;
+  }
 
   const char* mode = "fast";
   if (pagesUntilFullRefresh <= 1) {
@@ -870,7 +888,6 @@ bool XtcBook::drawPage(Gfx& gfx, const uint32_t pageIndex, int& pagesUntilFullRe
     --pagesUntilFullRefresh;
   }
 
-  error = xtc::Error::Ok;
   LOG_INF("PERF", "page %lu/%u bw %s hit=%d full=%d mhz=%u blit=%lums total=%lums",
           static_cast<unsigned long>(pageIndex + 1), header.pageCount, mode, prefetched ? 1 : 0, fullFrame ? 1 : 0,
           static_cast<unsigned>(getCpuFrequencyMhz()), blitMs, static_cast<unsigned long>(millis() - tPage));

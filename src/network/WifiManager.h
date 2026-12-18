@@ -39,6 +39,8 @@ class WifiManager {
   std::string localIp() const;
   std::string connectedSsid() const;
   void disconnect();
+  // Stops and deinits the Wi-Fi driver to reclaim heap before deep sleep.
+  void shutdown();
 
  private:
   bool ensureStarted();

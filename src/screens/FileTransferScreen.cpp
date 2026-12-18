@@ -24,8 +24,16 @@ void FileTransferScreen::onEnter() {
 
 void FileTransferScreen::onExit() {
   server.stop();
+  started = false;
   Screen::onExit();
   WifiSession::end(gfx);
+}
+
+void FileTransferScreen::onBeforeSleep() {
+  if (started) {
+    server.stop();
+    started = false;
+  }
 }
 
 void FileTransferScreen::loop() {

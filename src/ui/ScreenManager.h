@@ -40,6 +40,7 @@ class ScreenManager {
   void flushBeforeSleep();
 
   bool isReader() const { return current && current->isReader(); }
+  bool isShowingReaderPage() const { return current && current->isShowingReaderPage(); }
   bool blocksSleep() const { return current && current->blocksSleep(); }
 };
 

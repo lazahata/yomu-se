@@ -21,6 +21,7 @@ class FileTransferScreen final : public Screen {
       : Screen("FileTransfer", gfx, input), ssid(std::move(ssid)) {}
   void onEnter() override;
   void onExit() override;
+  void onBeforeSleep() override;
   void loop() override;
   void render() override;
   bool blocksSleep() const override { return true; }

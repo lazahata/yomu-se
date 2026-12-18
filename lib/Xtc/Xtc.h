@@ -43,6 +43,9 @@ class XtcBook {
   // pagesUntilFullRefresh is decremented each call and reset to refreshFrequency at the periodic full refresh.
   bool drawPage(Gfx& gfx, uint32_t pageIndex, int& pagesUntilFullRefresh, int refreshFrequency);
 
+  // Decodes and blits pageIndex into gfx's framebuffer without presenting.
+  bool blitPage(Gfx& gfx, uint32_t pageIndex);
+
   // Best-effort load of targetPage into pageBuffer. No-op if already loaded,
   // out of range, or larger than the panel.
   void prefetchPage(uint32_t targetPage, int maxWidth = 0, int maxHeight = 0);
@@ -100,5 +103,6 @@ class XtcBook {
   xtc::Error loadPageData(uint32_t pageIndex, const xtc::PageInfo& page);
   // Uncompressed XTG body size: one row-major plane.
   size_t decodedBitmapBytes(uint16_t width, uint16_t height) const;
+  bool blitPageInternal(Gfx& gfx, uint32_t pageIndex, bool& prefetched, bool& fullFrame, unsigned long& blitMs);
   void readChapters();
 };

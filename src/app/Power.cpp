@@ -8,7 +8,10 @@
 #include <HalTiltSensor.h>
 #include <HalTime.h>
 #include <Logging.h>
+#include <Memory.h>
+#include <Xtc.h>
 
+#include "app/BookProgress.h"
 #include "app/MappedInput.h"
 #include "app/SdLog.h"
 #include "app/Settings.h"
@@ -54,8 +57,7 @@ int iosPtToPx(const int pt) {
   return (pt * kPpi + 163 / 2) / 163;
 }
 
-void paintReaderCornerDots(const bool gyroOff, const bool powerOff) {
-  // Leave the current page on the panel and paint only the markers.
+void drawReaderCornerDots(const bool gyroOff, const bool powerOff) {
   const int dot = iosPtToPx(8);
   if (gyroOff) {
     gfx.fillRect(1, 1, dot, dot, true);
@@ -63,22 +65,55 @@ void paintReaderCornerDots(const bool gyroOff, const bool powerOff) {
   if (powerOff) {
     gfx.fillRect(gfx.width() - dot - 1, 1, dot, dot, true);
   }
+}
+
+void paintReaderCornerDots(const bool gyroOff, const bool powerOff) {
+  // Leave the current page on the panel and paint only the markers.
+  drawReaderCornerDots(gyroOff, powerOff);
   gfx.present(HalDisplay::FAST_REFRESH);
+}
+
+bool paintLastReadingPage() {
+  if (!Storage.ready() || !isXtcPath(settings.lastBookPath) || !Storage.exists(settings.lastBookPath)) {
+    return false;
+  }
+  // Heap-allocate XtcBook (~2 KB) to stay well within the 5 KB main task stack.
+  auto book = makeUniqueNoThrow<XtcBook>();
+  if (!book) {
+    LOG_ERR("SLP", "OOM opening sleep page");
+    return false;
+  }
+  if (book->open(settings.lastBookPath) != xtc::Error::Ok) {
+    LOG_ERR("SLP", "Sleep page open failed: %s", xtc::errorName(book->lastError()));
+    return false;
+  }
+  uint32_t page = BookProgress::load(settings.lastBookPath);
+  if (page >= book->pageCount()) {
+    page = book->pageCount() > 0 ? book->pageCount() - 1 : 0;
+  }
+  if (!book->blitPage(gfx, page)) {
+    LOG_ERR("SLP", "Sleep page %lu blit failed: %s", static_cast<unsigned long>(page),
+            xtc::errorName(book->lastError()));
+    return false;
+  }
+  drawReaderCornerDots(false, true);
+  feedLoopWDT();
+  gfx.present(HalDisplay::HALF_REFRESH);
+  return true;
 }
 
 void enterDeepSleep() {
   // Sleep prep (panel refresh, GPIO13 latch) must not run at the 10 MHz idle clock.
   HalPowerManager::Lock powerLock;
-  if (wifiManager.isActive()) {
-    wifiManager.disconnect();
-  }
   screenManager.flushBeforeSleep();
-  sdlog::flush();
-  if (screenManager.isReader()) {
+  wifiManager.shutdown();
+  feedLoopWDT();
+  if (screenManager.isShowingReaderPage()) {
     paintReaderCornerDots(tiltLock, true);
-  } else {
+  } else if (!paintLastReadingPage()) {
     paintDeepSleepWhite();
   }
+  sdlog::flush();
   halTiltSensor.deepSleep();
   display.deepSleep();
   Storage.shutdown();

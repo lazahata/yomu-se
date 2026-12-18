@@ -55,6 +55,7 @@ ReaderScreen::ReaderScreen(Gfx& gfx, MappedInput& input, const char* path) : Scr
 }
 
 bool ReaderScreen::tryOpen() {
+  renderedPage = false;
   if (book.open(bookPath) != xtc::Error::Ok) {
     LOG_ERR("RDR", "Failed to open %s: %s", bookPath, xtc::errorName(book.lastError()));
     loaded = false;
@@ -97,12 +98,16 @@ void ReaderScreen::onEnter() {
 
 void ReaderScreen::onExit() {
   flushProgress();
+  renderedPage = false;
   book.close();
   halTiltSensor.clearPendingEvents();
   Screen::onExit();
 }
 
-void ReaderScreen::onResume() { pagesUntilFull = 1; }
+void ReaderScreen::onResume() {
+  pagesUntilFull = 1;
+  renderedPage = false;
+}
 
 void ReaderScreen::onBeforeSleep() { flushProgress(); }
 
@@ -231,14 +236,17 @@ void ReaderScreen::prefetchNext() {
 void ReaderScreen::render() {
   const auto& t = uiText::tr();
   if (!loaded) {
+    renderedPage = false;
     showStatus(t.couldNotOpenBook, xtcErrorText(book.lastError()), t.confirmRetry);
     return;
   }
   if (memFailed) {
+    renderedPage = false;
     showStatus(t.outOfMemory, nullptr, t.confirmRetry);
     return;
   }
   if (pageFailed) {
+    renderedPage = false;
     showPageError();
     return;
   }
@@ -261,10 +269,12 @@ void ReaderScreen::render() {
   display.setBusyWaitWork(nullptr, nullptr);
   if (!painted) {
     LOG_ERR("RDR", "Blit page %lu failed: %s", static_cast<unsigned long>(page), xtc::errorName(book.lastError()));
+    renderedPage = false;
     pageFailed = true;
     showPageError();
     return;
   }
+  renderedPage = true;
   if (power::tiltLocked()) {
     power::paintGyroOffMarker();
   }

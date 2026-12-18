@@ -367,11 +367,25 @@ void WifiManager::disconnect() {
   autoReconnect = false;
   connecting = false;
   connected = false;
+  scanRunning = false;
+  scanDone = false;
+  scanFailed = false;
   ipAddr = 0;
   if (started) {
     (void)esp_wifi_disconnect();
     (void)esp_wifi_stop();
     (void)esp_wifi_set_mode(WIFI_MODE_NULL);
     started = false;
+  }
+}
+
+void WifiManager::shutdown() {
+  disconnect();
+  if (initialized) {
+    (void)esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiManager::onEvent);
+    (void)esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, &WifiManager::onEvent);
+    (void)esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_LOST_IP, &WifiManager::onEvent);
+    (void)esp_wifi_deinit();
+    initialized = false;
   }
 }

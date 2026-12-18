@@ -16,6 +16,7 @@ class ReaderScreen final : public Screen {
   // Held over the page until Confirm retries or a page turn leaves it.
   bool pageFailed = false;
   bool memFailed = false;
+  bool renderedPage = false;
 
   bool tryOpen();
   void flushProgress();
@@ -32,6 +33,7 @@ class ReaderScreen final : public Screen {
   void loop() override;
   void render() override;
   bool isReader() const override { return true; }
+  bool isShowingReaderPage() const override { return loaded && !pageFailed && !memFailed && renderedPage; }
 
   void jumpToPage(uint32_t targetPage);
 };
