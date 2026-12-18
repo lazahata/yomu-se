@@ -37,6 +37,7 @@ class ScreenManager {
   bool goToFirmwareUpdate(bool recovery = false);
   bool goToWifiFileTransfer();
   void showMessage(const char* text, bool rebootOnDismiss = false);
+  void flushBeforeSleep();
 
   bool isReader() const { return current && current->isReader(); }
   bool blocksSleep() const { return current && current->blocksSleep(); }

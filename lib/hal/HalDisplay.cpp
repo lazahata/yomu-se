@@ -84,7 +84,16 @@ void invertBytes(uint8_t* buf, const size_t len) {
   if (!buf) {
     return;
   }
-  for (size_t i = 0; i < len; ++i) {
+  size_t i = 0;
+  if ((reinterpret_cast<uintptr_t>(buf) & 3u) == 0) {
+    auto* words = reinterpret_cast<uint32_t*>(buf);
+    const size_t nWords = len / 4;
+    for (size_t w = 0; w < nWords; ++w) {
+      words[w] = ~words[w];
+    }
+    i = nWords * 4;
+  }
+  for (; i < len; ++i) {
     buf[i] = static_cast<uint8_t>(~buf[i]);
   }
 }
@@ -219,6 +228,8 @@ void HalDisplay::setInverted(const bool inverted) {
 
 void HalDisplay::displayBuffer(RefreshMode mode) {
   if (!_frameBuffer) {
+    _busyWaitWork = nullptr;
+    _busyWaitWorkCtx = nullptr;
     return;
   }
   if (_inversionDirty && mode == FAST_REFRESH) {
@@ -237,6 +248,8 @@ void HalDisplay::displayBuffer(RefreshMode mode) {
   if (_inverted) {
     invertBytes(_frameBuffer, x3::kFrameBufferSize);
   }
+  _busyWaitWork = nullptr;
+  _busyWaitWorkCtx = nullptr;
   _inversionDirty = false;
   LOG_INF("PERF", "panel %s %lums", refreshName(mode), static_cast<unsigned long>(millis() - t0));
 }
@@ -269,7 +282,7 @@ void HalDisplay::cmd(const uint8_t c) {
   x3spi::acquire(dev);
   setPin(x3::kEpdDc, 0);
   setPin(x3::kEpdCs, 0);
-  x3spi::transferByte(dev, c);
+  x3spi::writeByte(dev, c);
   setPin(x3::kEpdCs, 1);
   x3spi::release(dev);
 }
@@ -279,7 +292,7 @@ void HalDisplay::data(const uint8_t d) {
   x3spi::acquire(dev);
   setPin(x3::kEpdDc, 1);
   setPin(x3::kEpdCs, 0);
-  x3spi::transferByte(dev, d);
+  x3spi::writeByte(dev, d);
   setPin(x3::kEpdCs, 1);
   x3spi::release(dev);
 }
@@ -299,7 +312,7 @@ void HalDisplay::cmdData(const uint8_t c, const uint8_t* d, const uint16_t len) 
   x3spi::acquire(dev);
   setPin(x3::kEpdCs, 0);
   setPin(x3::kEpdDc, 0);
-  x3spi::transferByte(dev, c);
+  x3spi::writeByte(dev, c);
   if (len > 0 && d != nullptr) {
     setPin(x3::kEpdDc, 1);
     x3spi::writeBytes(dev, d, len);
@@ -316,8 +329,14 @@ void HalDisplay::cmdData2(const uint8_t c, const uint8_t d0, const uint8_t d1) {
 void HalDisplay::waitBusy() {
   // X3 two-phase BUSY_N: wait for LOW edge (up to 1 s), then wait back to HIGH (up to 30 s).
   const unsigned long start = millis();
+  uint8_t fastPolls = 40;
   while (getPin(x3::kEpdBusy) == 1) {
-    delay(1);
+    if (fastPolls > 0) {
+      --fastPolls;
+      delayMicroseconds(50);
+    } else {
+      delay(1);
+    }
     if (millis() - start > 1000) {
       return;
     }
@@ -326,6 +345,20 @@ void HalDisplay::waitBusy() {
   while (getPin(x3::kEpdBusy) == 0) {
     if (!longWait && millis() - start > kBusyHookThresholdMs) {
       longWait = true;
+    }
+    if (longWait && _busyWaitWork) {
+      if (_busyWaitSliceHook) {
+        _busyWaitSliceHook(x3::kEpdBusy, 0);
+      }
+      BusyWaitWork work = _busyWaitWork;
+      void* ctx = _busyWaitWorkCtx;
+      _busyWaitWork = nullptr;
+      _busyWaitWorkCtx = nullptr;
+      work(ctx);
+      if (_busyWaitSliceHook) {
+        _busyWaitSliceHook(x3::kEpdBusy, 0);
+      }
+      continue;
     }
     if (!(longWait && _busyWaitSliceHook && _busyWaitSliceHook(x3::kEpdBusy, 0))) {
       delay(1);
@@ -336,29 +369,32 @@ void HalDisplay::waitBusy() {
   }
 }
 
-void HalDisplay::sendPlaneFlipped(const uint8_t ramCmd, const uint8_t* plane) {
-  cmd(ramCmd);
+void HalDisplay::sendPlane(const uint8_t ramCmd, const uint8_t* plane) {
   spi_device_handle_t dev = x3spi::epdDevice();
   x3spi::acquire(dev);
   setPin(x3::kEpdCs, 0);
+  setPin(x3::kEpdDc, 0);
+  x3spi::writeByte(dev, ramCmd);
   setPin(x3::kEpdDc, 1);
-  for (int y = x3::kDisplayHeight - 1; y >= 0; --y) {
-    x3spi::writeBytes(dev, plane + static_cast<uint32_t>(y) * x3::kDisplayWidthBytes, x3::kDisplayWidthBytes);
-  }
+  x3spi::writeBytes(dev, plane, x3::kFrameBufferSize);
   setPin(x3::kEpdCs, 1);
   x3spi::release(dev);
 }
 
 void HalDisplay::fillPlane(const uint8_t ramCmd, const uint8_t fillByte) {
-  uint8_t row[x3::kDisplayWidthBytes];
-  memset(row, fillByte, sizeof(row));
-  cmd(ramCmd);
+  alignas(4) uint8_t chunk[512];
+  memset(chunk, fillByte, sizeof(chunk));
   spi_device_handle_t dev = x3spi::epdDevice();
   x3spi::acquire(dev);
   setPin(x3::kEpdCs, 0);
+  setPin(x3::kEpdDc, 0);
+  x3spi::writeByte(dev, ramCmd);
   setPin(x3::kEpdDc, 1);
-  for (uint16_t y = 0; y < x3::kDisplayHeight; ++y) {
-    x3spi::writeBytes(dev, row, sizeof(row));
+  size_t remaining = x3::kFrameBufferSize;
+  while (remaining > 0) {
+    const size_t n = remaining > sizeof(chunk) ? sizeof(chunk) : remaining;
+    x3spi::writeBytes(dev, chunk, n);
+    remaining -= n;
   }
   setPin(x3::kEpdCs, 1);
   x3spi::release(dev);
@@ -431,13 +467,13 @@ void HalDisplay::displayUc8253(RefreshMode mode) {
     loadUc8253BankCdi(0x29, 0x07, x3lut::kUc8253Full);
     fillPlane(CMD_DTM1, 0xFF);
     cmd(CMD_DATA_STOP);
-    sendPlaneFlipped(CMD_DTM2, _frameBuffer);
+    sendPlane(CMD_DTM2, _frameBuffer);
   } else if (doHalfSync) {
     loadUc8253BankCdi(0xA9, 0x07, x3lut::kUc8253Half);
-    sendPlaneFlipped(CMD_DTM2, _frameBuffer);
+    sendPlane(CMD_DTM2, _frameBuffer);
   } else {
     loadUc8253BankCdi(0x29, 0x07, x3lut::kUc8253Fast);
-    sendPlaneFlipped(CMD_DTM2, _frameBuffer);
+    sendPlane(CMD_DTM2, _frameBuffer);
   }
 
   triggerRefresh();
@@ -450,21 +486,21 @@ void HalDisplay::displayUc8253(RefreshMode mode) {
     loadUc8253BankCdi(0xA9, 0x07, x3lut::kUc8253Normal);
     cmd(CMD_PARTIAL_IN);
     cmdData(CMD_PARTIAL_WINDOW, kFullWindow, sizeof(kFullWindow));
-    sendPlaneFlipped(CMD_DTM2, _frameBuffer);
+    sendPlane(CMD_DTM2, _frameBuffer);
     cmd(CMD_PARTIAL_OUT);
     triggerRefresh();
   }
 
-  sendPlaneFlipped(CMD_DTM1, _frameBuffer);
+  sendPlane(CMD_DTM1, _frameBuffer);
   cmd(CMD_DATA_STOP);
   _baselineValid = true;
 
   // First differential after a full garbles on UC8253; spend a no-op fast settle.
   if (doFullSync) {
     loadUc8253BankCdi(0x29, 0x07, x3lut::kUc8253Fast);
-    sendPlaneFlipped(CMD_DTM2, _frameBuffer);
+    sendPlane(CMD_DTM2, _frameBuffer);
     triggerRefresh();
-    sendPlaneFlipped(CMD_DTM1, _frameBuffer);
+    sendPlane(CMD_DTM1, _frameBuffer);
     cmd(CMD_DATA_STOP);
   }
 
@@ -505,12 +541,12 @@ void HalDisplay::displayUc8279(const RefreshMode mode) {
   if (unknownOld) {
     cmd(CMD_PARTIAL_IN);
     cmdData(CMD_PARTIAL_WINDOW, kFullWindow, sizeof(kFullWindow));
-    sendPlaneFlipped(CMD_DTM1, _frameBuffer);
+    sendPlane(CMD_DTM1, _frameBuffer);
     cmd(CMD_DATA_STOP);
   } else {
     cmd(CMD_PARTIAL_IN);
   }
-  sendPlaneFlipped(CMD_DTM2, _frameBuffer);
+  sendPlane(CMD_DTM2, _frameBuffer);
   cmd(CMD_DATA_STOP);
 
   cmd(CMD_VCOM_DATA_INTERVAL);
@@ -523,7 +559,7 @@ void HalDisplay::displayUc8279(const RefreshMode mode) {
   data(x3lut::kUc8279CdiLater);
 
   // Sync DTM1 inside the PTL window before PTOUT so subsequent DU diffs align.
-  sendPlaneFlipped(CMD_DTM1, _frameBuffer);
+  sendPlane(CMD_DTM1, _frameBuffer);
   cmd(CMD_DATA_STOP);
   cmd(CMD_PARTIAL_OUT);
 

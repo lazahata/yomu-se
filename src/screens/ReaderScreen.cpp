@@ -1,11 +1,15 @@
 #include "screens/ReaderScreen.h"
 
 #include <Gfx.h>
+#include <HalDisplay.h>
+#include <HalPowerManager.h>
 #include <HalTiltSensor.h>
+#include <HalTime.h>
 #include <Logging.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 #include "app/BookProgress.h"
 #include "app/Power.h"
@@ -16,6 +20,8 @@
 #include "ui/fontIds.h"
 
 namespace {
+constexpr unsigned long kProgressSaveDelayMs = 1500;
+
 const char* xtcErrorText(const xtc::Error err) {
   const auto& t = uiText::tr();
   switch (err) {
@@ -57,16 +63,29 @@ bool ReaderScreen::tryOpen() {
   loaded = true;
   pageFailed = false;
   memFailed = false;
+  progressDirty = false;
+  lastTurnDir = 1;
   page = BookProgress::load(bookPath);
   if (page >= book.pageCount()) {
     LOG_INF("RDR", "Saved page %lu past end (%u), clamping", static_cast<unsigned long>(page), book.pageCount());
     page = book.pageCount() > 0 ? book.pageCount() - 1 : 0;
   }
-  snprintf(settings.lastBookPath, sizeof(settings.lastBookPath), "%s", bookPath);
-  settings.save();
+  if (strcmp(settings.lastBookPath, bookPath) != 0) {
+    snprintf(settings.lastBookPath, sizeof(settings.lastBookPath), "%s", bookPath);
+    settings.save();
+  }
   LOG_INF("RDR", "Open %s page %lu/%u '%s'", bookPath, static_cast<unsigned long>(page + 1), book.pageCount(),
           book.title());
   return true;
+}
+
+void ReaderScreen::flushProgress() {
+  if (!loaded || !progressDirty) {
+    return;
+  }
+  HalPowerManager::Lock powerLock;
+  BookProgress::save(bookPath, page);
+  progressDirty = false;
 }
 
 void ReaderScreen::onEnter() {
@@ -77,15 +96,15 @@ void ReaderScreen::onEnter() {
 }
 
 void ReaderScreen::onExit() {
-  if (loaded) {
-    BookProgress::save(bookPath, page);
-  }
+  flushProgress();
   book.close();
   halTiltSensor.clearPendingEvents();
   Screen::onExit();
 }
 
 void ReaderScreen::onResume() { pagesUntilFull = 1; }
+
+void ReaderScreen::onBeforeSleep() { flushProgress(); }
 
 void ReaderScreen::loop() {
   if (!loaded) {
@@ -114,6 +133,7 @@ void ReaderScreen::loop() {
     finish();
     return;
   } else if (input.wasReleased(MappedInput::Button::Confirm)) {
+    flushProgress();
     pagesUntilFull = 1;
     const auto& chapterList = book.getChapters();
     if (!pushNew<ChapterSelectionScreen>(
@@ -133,6 +153,7 @@ void ReaderScreen::loop() {
     const uint32_t step = std::min(static_cast<uint32_t>(delta), maxForward);
     if (step > 0) {
       page += step;
+      lastTurnDir = 1;
       moved = true;
     } else {
       LOG_DBG("RDR", "Already last page");
@@ -141,6 +162,7 @@ void ReaderScreen::loop() {
     const uint32_t step = std::min(static_cast<uint32_t>(-delta), page);
     if (step > 0) {
       page -= step;
+      lastTurnDir = -1;
       moved = true;
     } else {
       LOG_DBG("RDR", "Already first page");
@@ -149,9 +171,12 @@ void ReaderScreen::loop() {
   if (moved) {
     pageFailed = false;
     memFailed = false;
+    progressDirty = true;
+    progressDirtyAt = millis();
     LOG_DBG("RDR", "Page %lu/%u", static_cast<unsigned long>(page + 1), book.pageCount());
-    BookProgress::save(bookPath, page);
     requestUpdate();
+  } else if (progressDirty && (millis() - progressDirtyAt) >= kProgressSaveDelayMs) {
+    flushProgress();
   }
 }
 
@@ -168,11 +193,13 @@ void ReaderScreen::jumpToPage(const uint32_t targetPage) {
     return;
   }
   page = targetPage;
+  lastTurnDir = 1;
   pageFailed = false;
   memFailed = false;
   pagesUntilFull = 1;
+  progressDirty = true;
+  progressDirtyAt = millis();
   LOG_INF("RDR", "Jumped to page %lu/%u", static_cast<unsigned long>(page + 1), book.pageCount());
-  BookProgress::save(bookPath, page);
   requestUpdate();
 }
 
@@ -185,6 +212,20 @@ void ReaderScreen::showPageError() {
     detail = nullptr;
   }
   showStatus(title, detail, t.confirmRetry);
+}
+
+void ReaderScreen::prefetchNext() {
+  const int queued = input.queuedPageDelta();
+  if (queued >= -1 && queued <= 1) {
+    const int dir = (queued != 0) ? queued : lastTurnDir;
+    if (dir > 0 && page + 1 < book.pageCount()) {
+      book.prefetchPage(page + 1, gfx.width(), gfx.height());
+    } else if (dir < 0 && page > 0) {
+      book.prefetchPage(page - 1, gfx.width(), gfx.height());
+    }
+  } else {
+    LOG_DBG("RDR", "Skip prefetch (queued delta %d)", queued);
+  }
 }
 
 void ReaderScreen::render() {
@@ -202,7 +243,22 @@ void ReaderScreen::render() {
     return;
   }
 
+  // Run next-page SD prefetch while the panel drives the refresh (EPD CS is HIGH).
+  struct PrefetchCtx {
+    ReaderScreen* self;
+    bool ran;
+  };
+  PrefetchCtx prefetchCtx{this, false};
+  display.setBusyWaitWork(
+      [](void* raw) {
+        auto* ctx = static_cast<PrefetchCtx*>(raw);
+        ctx->ran = true;
+        ctx->self->prefetchNext();
+      },
+      &prefetchCtx);
+
   const bool painted = book.drawPage(gfx, page, pagesUntilFull, settings.refreshEveryNPages);
+  display.setBusyWaitWork(nullptr, nullptr);
   if (!painted) {
     LOG_ERR("RDR", "Blit page %lu failed: %s", static_cast<unsigned long>(page), xtc::errorName(book.lastError()));
     pageFailed = true;
@@ -212,11 +268,7 @@ void ReaderScreen::render() {
   if (power::tiltLocked()) {
     power::paintGyroOffMarker();
   }
-
-  const int queued = input.queuedPageDelta();
-  if (queued >= 0 && queued <= 1) {
-    book.prefetchForward(page, gfx.width(), gfx.height());
-  } else {
-    LOG_DBG("RDR", "Skip prefetch (queued delta %d)", queued);
+  if (!prefetchCtx.ran) {
+    prefetchNext();
   }
 }

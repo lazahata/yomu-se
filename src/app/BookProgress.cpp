@@ -46,11 +46,16 @@ uint32_t load(const char* bookPath) {
 }
 
 void save(const char* bookPath, const uint32_t page) {
-  Storage.ensureDirectoryExists(Settings::kDir);
   char p[64];
   formatSidecarPath(p, sizeof(p), "p", key(bookPath));
-  HalFile f;
-  if (!Storage.openFileForWrite("PRG", p, f)) {
+  // Overwrite in place without O_TRUNC so FAT does not free/reallocate a cluster
+  // on every page turn; create the sidecar directory only if open fails.
+  HalFile f = Storage.open(p, O_RDWR | O_CREAT);
+  if (!f) {
+    Storage.ensureDirectoryExists(Settings::kDir);
+    f = Storage.open(p, O_RDWR | O_CREAT);
+  }
+  if (!f) {
     LOG_ERR("PRG", "Could not write %s", p);
     return;
   }

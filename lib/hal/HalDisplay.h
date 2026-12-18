@@ -29,6 +29,14 @@ class HalDisplay {
   // Optional poll during blocking BUSY waits (button edges the main loop would miss).
   void setBusyWaitSliceHook(bool (*sliceHook)(int8_t busyPin, uint8_t busyLevel)) { _busyWaitSliceHook = sliceHook; }
 
+  // Optional one-shot work invoked once while BUSY_N is LOW during the next
+  // displayBuffer() refresh (panel CS is HIGH so SPI2 is idle).
+  using BusyWaitWork = void (*)(void* ctx);
+  void setBusyWaitWork(BusyWaitWork work, void* ctx) {
+    _busyWaitWork = work;
+    _busyWaitWorkCtx = ctx;
+  }
+
   // Framebuffer stays in normal polarity. The driver inverts in-place while sending.
   void setInverted(bool inverted);
   void deepSleep();
@@ -47,7 +55,7 @@ class HalDisplay {
   void cmdData(uint8_t c, const uint8_t* d, uint16_t len);
   void cmdData2(uint8_t c, uint8_t d0, uint8_t d1);
   void waitBusy();
-  void sendPlaneFlipped(uint8_t ramCmd, const uint8_t* plane);
+  void sendPlane(uint8_t ramCmd, const uint8_t* plane);
   void fillPlane(uint8_t ramCmd, uint8_t fillByte);
 
   // Controller-specific bring-up and B/W refresh.
@@ -61,6 +69,8 @@ class HalDisplay {
 
   uint8_t* _frameBuffer = nullptr;
   bool (*_busyWaitSliceHook)(int8_t busyPin, uint8_t busyLevel) = nullptr;
+  BusyWaitWork _busyWaitWork = nullptr;
+  void* _busyWaitWorkCtx = nullptr;
 
   bool _isUc8279 = false;
   bool _inverted = false;

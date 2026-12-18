@@ -9,6 +9,7 @@
 #include <HalTime.h>
 #include <Logging.h>
 
+#include "app/MappedInput.h"
 #include "app/SdLog.h"
 #include "app/Settings.h"
 #include "network/WifiManager.h"
@@ -71,6 +72,7 @@ void enterDeepSleep() {
   if (wifiManager.isActive()) {
     wifiManager.disconnect();
   }
+  screenManager.flushBeforeSleep();
   sdlog::flush();
   if (screenManager.isReader()) {
     paintReaderCornerDots(tiltLock, true);
@@ -198,6 +200,10 @@ void power::maybeUnlockTilt(HalGPIO& gpio) {
 }
 
 void power::idleDelay() {
+  if (MappedInput::hasPendingInput()) {
+    yield();
+    return;
+  }
   // The idle power-saving delay only matters on the reader screen, where the
   // device typically sits for long stretches between button presses. Other
   // screens (home, settings, browser, file transfer) are short, active

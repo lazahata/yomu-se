@@ -29,6 +29,9 @@ class Screen {
   // must change when this screen is uncovered. Call the base so the next
   // presentUi() uses HALF_REFRESH.
   virtual void onResume();
+  // Called on every live screen (active and stacked) right before deep sleep
+  // shuts down storage. Override to flush deferred SD writes.
+  virtual void onBeforeSleep() {}
   virtual void loop() {}
   virtual void render() {}
   virtual bool isReader() const { return false; }

@@ -48,7 +48,7 @@ class IdfSdSpiDriver : public SdSpiBaseClass {
     return 0;
   }
 
-  void send(const uint8_t data) override { (void)x3spi::transferByte(dev, data); }
+  void send(const uint8_t data) override { x3spi::writeByte(dev, data); }
 
   void send(const uint8_t* buf, const size_t count) override { x3spi::writeBytes(dev, buf, count); }
 

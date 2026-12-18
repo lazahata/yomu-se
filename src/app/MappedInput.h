@@ -15,6 +15,10 @@ class MappedInput {
 
   // Call once from appSetup() after display.begin().
   static void installBusyWaitPoll();
+  static bool hasPendingInput() {
+    return (pendingUpTaps | pendingDownTaps | pendingLeftTaps | pendingRightTaps | pendingConfirmTaps |
+            pendingCancelTaps) != 0;
+  }
 
   void resetPendingPageTaps();
 

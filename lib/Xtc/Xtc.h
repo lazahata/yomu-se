@@ -43,9 +43,9 @@ class XtcBook {
   // pagesUntilFullRefresh is decremented each call and reset to refreshFrequency at the periodic full refresh.
   bool drawPage(Gfx& gfx, uint32_t pageIndex, int& pagesUntilFullRefresh, int refreshFrequency);
 
-  // Best-effort load of fromPageIndex+1 into pageBuffer. No-op if already loaded,
-  // past the end, or larger than the panel. Call after drawPage when the next turn is likely +1.
-  void prefetchForward(uint32_t fromPageIndex, int maxWidth = 0, int maxHeight = 0);
+  // Best-effort load of targetPage into pageBuffer. No-op if already loaded,
+  // out of range, or larger than the panel.
+  void prefetchPage(uint32_t targetPage, int maxWidth = 0, int maxHeight = 0);
 
  private:
   char filepath[512]{};
@@ -65,6 +65,7 @@ class XtcBook {
   static uint8_t* pageBuffer;
   static size_t pageBufferCapacity;
   static uint8_t* inflateBuffer;
+  static void* inflateState;
   uint32_t loadedPageIndex = 0xFFFFFFFFu;
 
   // Spatial page-table window: 4 behind / 59 ahead of the miss, 1 KB, O(1) in

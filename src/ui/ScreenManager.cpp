@@ -200,3 +200,14 @@ void ScreenManager::showMessage(const char* text, const bool rebootOnDismiss) {
     replace(std::move(message));
   }
 }
+
+void ScreenManager::flushBeforeSleep() {
+  if (current) {
+    current->onBeforeSleep();
+  }
+  for (auto& stacked : stack) {
+    if (stacked) {
+      stacked->onBeforeSleep();
+    }
+  }
+}

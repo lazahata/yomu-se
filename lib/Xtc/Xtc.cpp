@@ -4,13 +4,12 @@
 #include <HalTime.h>
 #include <Logging.h>
 #include <esp_heap_caps.h>
+#include <miniz.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <strings.h>
-
-#include "puff.h"
 
 static_assert(sizeof(xtc::Header) == 56, "XTC header is 56 bytes");
 static_assert(sizeof(xtc::PageTableEntry) == 16, "page table entry is 16 bytes");
@@ -19,6 +18,7 @@ static_assert(sizeof(xtc::PageHeader) == 22, "XTG page header is 22 bytes");
 uint8_t* XtcBook::pageBuffer = nullptr;
 size_t XtcBook::pageBufferCapacity = 0;
 uint8_t* XtcBook::inflateBuffer = nullptr;
+void* XtcBook::inflateState = nullptr;
 
 bool isXtcPath(const char* path) {
   if (!path) {
@@ -47,30 +47,83 @@ void logHeap(const char* what) {
           static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
 }
 
-// SD window for puff_stream(): small enough to malloc from a fragmented heap
-// (the previous path needed a 20-30 KB contiguous rawBuffer and failed with
-// freeHeap=27 KB / largestFreeBlock=13 KB), large enough for a few FAT sectors.
+// SD streaming window for ROM tinfl_decompress(): 4 KB aligns cleanly with
+// 512-byte FAT sectors while staying small enough to reserve without fragmenting heap.
 constexpr size_t kInflateChunk = 4096;
 
-struct DeflateIn {
-  HalFile* file;
-  size_t remaining;
-  bool ioError = false;
-};
+bool inflateFromFile(HalFile& file, size_t remaining, uint8_t* dst, const size_t dstSize, tinfl_decompressor* decomp,
+                     uint8_t* inBuf, const size_t inCap, bool& ioError, int& statusOut, size_t& decodedOut,
+                     size_t& remainingOut) {
+  tinfl_init(decomp);
+  size_t inPos = 0;
+  size_t inAvail = 0;
+  size_t outPos = 0;
 
-int refillDeflate(unsigned char* buf, unsigned long cap, void* user) {
-  auto* in = static_cast<DeflateIn*>(user);
-  if (in->remaining == 0) {
-    return 0;
+  for (;;) {
+    if (inAvail == 0 && remaining > 0) {
+      inPos = 0;
+      const size_t want = remaining < inCap ? remaining : inCap;
+      const int got = file.read(inBuf, want);
+      if (got <= 0) {
+        ioError = true;
+        statusOut = -100;
+        decodedOut = outPos;
+        remainingOut = remaining;
+        return false;
+      }
+      inAvail = static_cast<size_t>(got);
+      remaining -= inAvail;
+    }
+
+    size_t inBytes = inAvail;
+    size_t outBytes = dstSize - outPos;
+    const mz_uint32 flags =
+        TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | (remaining > 0 ? TINFL_FLAG_HAS_MORE_INPUT : 0u);
+    const tinfl_status status =
+        tinfl_decompress(decomp, inBuf + inPos, &inBytes, dst, dst + outPos, &outBytes, flags);
+
+    inPos += inBytes;
+    inAvail -= inBytes;
+    outPos += outBytes;
+
+    if (status == TINFL_STATUS_DONE) {
+      statusOut = static_cast<int>(status);
+      decodedOut = outPos;
+      remainingOut = remaining + inAvail;
+      return outPos == dstSize;
+    }
+    if (status == TINFL_STATUS_NEEDS_MORE_INPUT) {
+      if (remaining == 0 && (inAvail == 0 || (inBytes == 0 && outBytes == 0))) {
+        statusOut = static_cast<int>(status);
+        decodedOut = outPos;
+        remainingOut = remaining + inAvail;
+        return false;
+      }
+      if (inAvail > 0 && inPos > 0) {
+        memmove(inBuf, inBuf + inPos, inAvail);
+        inPos = 0;
+      }
+      if (inAvail > 0 && remaining > 0 && inAvail < inCap) {
+        const size_t space = inCap - inAvail;
+        const size_t want = remaining < space ? remaining : space;
+        const int got = file.read(inBuf + inAvail, want);
+        if (got <= 0) {
+          ioError = true;
+          statusOut = -100;
+          decodedOut = outPos;
+          remainingOut = remaining;
+          return false;
+        }
+        inAvail += static_cast<size_t>(got);
+        remaining -= static_cast<size_t>(got);
+      }
+      continue;
+    }
+    statusOut = static_cast<int>(status);
+    decodedOut = outPos;
+    remainingOut = remaining + inAvail;
+    return false;
   }
-  const size_t n = cap < in->remaining ? static_cast<size_t>(cap) : in->remaining;
-  const int got = in->file->read(buf, n);
-  if (got <= 0) {
-    in->ioError = true;
-    return -1;
-  }
-  in->remaining -= static_cast<size_t>(got);
-  return got;
 }
 
 // malloc the new block first so a failure keeps the existing buffer instead of
@@ -104,6 +157,9 @@ bool XtcBook::reserveScratchBuffers(const uint16_t maxWidth, const uint16_t maxH
   if (!inflateBuffer) {
     inflateBuffer = static_cast<uint8_t*>(malloc(kInflateChunk));
   }
+  if (!inflateState) {
+    inflateState = malloc(sizeof(tinfl_decompressor));
+  }
   if (growBuffer(pageBuffer, pageBufferCapacity, bitmapSize)) {
     logHeap("Reserved page buffer");
     return true;
@@ -120,6 +176,8 @@ void XtcBook::releaseScratchBuffers() {
   pageBufferCapacity = 0;
   free(inflateBuffer);
   inflateBuffer = nullptr;
+  free(inflateState);
+  inflateState = nullptr;
   logHeap("Released scratch buffers");
 }
 
@@ -498,14 +556,24 @@ xtc::Error XtcBook::loadPageData(const uint32_t pageIndex, const xtc::PageInfo& 
         return xtc::Error::OutOfMemory;
       }
     }
-    DeflateIn in{&file, compressedSize, false};
-    unsigned long destLen = static_cast<unsigned long>(bitmapSize);
-    const int puffErr = puff_stream(pageBuffer, &destLen, refillDeflate, &in, inflateBuffer, kInflateChunk);
-    if (puffErr != 0 || destLen != bitmapSize) {
-      LOG_ERR("XTC", "Page %lu decompression failed: err=%d io=%d decoded=%lu expected=%lu remaining=%u",
-              static_cast<unsigned long>(pageIndex), puffErr, in.ioError ? 1 : 0, destLen,
-              static_cast<unsigned long>(bitmapSize), static_cast<unsigned>(in.remaining));
-      return in.ioError ? xtc::Error::ReadError : xtc::Error::DecodeFailed;
+    if (!inflateState) {
+      inflateState = malloc(sizeof(tinfl_decompressor));
+      if (!inflateState) {
+        LOG_ERR("XTC", "Failed to allocate inflate state");
+        return xtc::Error::OutOfMemory;
+      }
+    }
+    bool ioError = false;
+    int tinflStatus = 0;
+    size_t decodedLen = 0;
+    size_t remaining = compressedSize;
+    if (!inflateFromFile(file, compressedSize, pageBuffer, bitmapSize, static_cast<tinfl_decompressor*>(inflateState),
+                         inflateBuffer, kInflateChunk, ioError, tinflStatus, decodedLen, remaining)) {
+      LOG_ERR("XTC", "Page %lu decompression failed: status=%d io=%d decoded=%lu expected=%lu remaining=%u",
+              static_cast<unsigned long>(pageIndex), tinflStatus, ioError ? 1 : 0,
+              static_cast<unsigned long>(decodedLen), static_cast<unsigned long>(bitmapSize),
+              static_cast<unsigned>(remaining));
+      return ioError ? xtc::Error::ReadError : xtc::Error::DecodeFailed;
     }
   } else {
     LOG_ERR("XTC", "Page %lu has unsupported compression id %u", static_cast<unsigned long>(pageIndex),
@@ -638,43 +706,81 @@ const std::vector<xtc::ChapterInfo>& XtcBook::getChapters() {
 
 namespace {
 // XTG is portrait row-major: 8 pixels per byte, MSB leftmost, 0 = black, 1 = white.
-// The framebuffer is the landscape panel, 90° clockwise from that portrait, with
-// the same polarity (phyX = y, phyY = panelHeight-1-x, MSB is the leftmost panel
-// pixel). A full-frame page whose sides are multiples of 8 turns each 8 source
-// rows into one framebuffer byte-column: source pixel (x, y0+b) is bit (7-b)
-// of the byte at panel row (width-1-x).
-void blitXtgFullFrame(uint8_t* fb, const uint8_t* src, const uint16_t pageWidth, const uint16_t pageHeight,
-                      const uint16_t stride) {
+// The framebuffer is stored in panel wire order (phyX = y, phyY = x, MSB is the
+// leftmost panel pixel). Each 8×8 block transposes directly into 8 rows of one
+// framebuffer byte-column via a 3-stage 32-bit bit-matrix transpose.
+__attribute__((optimize("O2"))) void blitXtgFullFrame(uint8_t* fb, const uint8_t* src, const uint16_t pageWidth,
+                                                      const uint16_t pageHeight, const uint16_t stride) {
   const size_t rowBytes = static_cast<size_t>(pageWidth) / 8;
-  const int yGroups = pageHeight / 8;
-  for (int col = 0; col < yGroups; ++col) {
-    const uint8_t* rowPtr[8];
-    for (int b = 0; b < 8; ++b) {
-      rowPtr[b] = src + static_cast<size_t>(col * 8 + b) * rowBytes;
-    }
-    for (size_t xb = 0; xb < rowBytes; ++xb) {
-      uint8_t in[8];
-      for (int b = 0; b < 8; ++b) {
-        in[b] = rowPtr[b][xb];
+  const size_t yGroups = static_cast<size_t>(pageHeight) / 8;
+  const size_t stride8 = static_cast<size_t>(stride) * 8;
+  for (size_t col = 0; col < yGroups; ++col) {
+    const uint8_t* r0 = src + (col * 8) * rowBytes;
+    const uint8_t* r1 = r0 + rowBytes;
+    const uint8_t* r2 = r1 + rowBytes;
+    const uint8_t* r3 = r2 + rowBytes;
+    const uint8_t* r4 = r3 + rowBytes;
+    const uint8_t* r5 = r4 + rowBytes;
+    const uint8_t* r6 = r5 + rowBytes;
+    const uint8_t* r7 = r6 + rowBytes;
+    uint8_t* dst = fb + col;
+    for (size_t xb = 0; xb < rowBytes; ++xb, dst += stride8) {
+      uint32_t x = (static_cast<uint32_t>(r0[xb]) << 24) | (static_cast<uint32_t>(r1[xb]) << 16) |
+                   (static_cast<uint32_t>(r2[xb]) << 8) | static_cast<uint32_t>(r3[xb]);
+      uint32_t y = (static_cast<uint32_t>(r4[xb]) << 24) | (static_cast<uint32_t>(r5[xb]) << 16) |
+                   (static_cast<uint32_t>(r6[xb]) << 8) | static_cast<uint32_t>(r7[xb]);
+      if ((x & y) == 0xFFFFFFFFu) {
+        dst[0] = 0xFF;
+        dst[stride] = 0xFF;
+        dst[stride * 2] = 0xFF;
+        dst[stride * 3] = 0xFF;
+        dst[stride * 4] = 0xFF;
+        dst[stride * 5] = 0xFF;
+        dst[stride * 6] = 0xFF;
+        dst[stride * 7] = 0xFF;
+        continue;
       }
-      const int x0 = static_cast<int>(xb * 8);
-      for (int k = 0; k < 8; ++k) {
-        uint8_t packed = 0;
-        const int shift = 7 - k;
-        for (int b = 0; b < 8; ++b) {
-          packed |= static_cast<uint8_t>(((in[b] >> shift) & 1) << (7 - b));
-        }
-        const int phyY = static_cast<int>(pageWidth) - 1 - (x0 + k);
-        fb[static_cast<size_t>(phyY) * stride + static_cast<size_t>(col)] = packed;
+      if ((x | y) == 0u) {
+        dst[0] = 0x00;
+        dst[stride] = 0x00;
+        dst[stride * 2] = 0x00;
+        dst[stride * 3] = 0x00;
+        dst[stride * 4] = 0x00;
+        dst[stride * 5] = 0x00;
+        dst[stride * 6] = 0x00;
+        dst[stride * 7] = 0x00;
+        continue;
       }
+      uint32_t t = (x ^ (x >> 7)) & 0x00AA00AAu;
+      x = x ^ t ^ (t << 7);
+      t = (y ^ (y >> 7)) & 0x00AA00AAu;
+      y = y ^ t ^ (t << 7);
+
+      t = (x ^ (x >> 14)) & 0x0000CCCCu;
+      x = x ^ t ^ (t << 14);
+      t = (y ^ (y >> 14)) & 0x0000CCCCu;
+      y = y ^ t ^ (t << 14);
+
+      t = (x & 0xF0F0F0F0u) | ((y >> 4) & 0x0F0F0F0Fu);
+      y = ((x << 4) & 0xF0F0F0F0u) | (y & 0x0F0F0F0Fu);
+      x = t;
+
+      dst[0] = static_cast<uint8_t>(x >> 24);
+      dst[stride] = static_cast<uint8_t>(x >> 16);
+      dst[stride * 2] = static_cast<uint8_t>(x >> 8);
+      dst[stride * 3] = static_cast<uint8_t>(x);
+      dst[stride * 4] = static_cast<uint8_t>(y >> 24);
+      dst[stride * 5] = static_cast<uint8_t>(y >> 16);
+      dst[stride * 6] = static_cast<uint8_t>(y >> 8);
+      dst[stride * 7] = static_cast<uint8_t>(y);
     }
   }
 }
 
 // Caller has filled the framebuffer with white. Clears the black XTG pixels.
 // Page must already fit on the panel; ox/oy are the centering offsets.
-void blitXtgMasked(uint8_t* fb, const uint16_t stride, const int panelHeight, const uint8_t* src,
-                   const uint16_t pageWidth, const uint16_t pageHeight, const int ox, const int oy) {
+void blitXtgMasked(uint8_t* fb, const uint16_t stride, const uint8_t* src, const uint16_t pageWidth,
+                   const uint16_t pageHeight, const int ox, const int oy) {
   const size_t rowBytes = (static_cast<size_t>(pageWidth) + 7) / 8;
   for (uint16_t y = 0; y < pageHeight; ++y) {
     const uint8_t* row = src + static_cast<size_t>(y) * rowBytes;
@@ -685,7 +791,7 @@ void blitXtgMasked(uint8_t* fb, const uint16_t stride, const int panelHeight, co
       if ((row[x >> 3] >> (7 - (x & 7))) & 1) {
         continue;
       }
-      const int phyY = panelHeight - 1 - (ox + static_cast<int>(x));
+      const int phyY = ox + static_cast<int>(x);
       fb[static_cast<size_t>(phyY) * stride + byteCol] &= clearMask;
     }
   }
@@ -750,7 +856,7 @@ bool XtcBook::drawPage(Gfx& gfx, const uint32_t pageIndex, int& pagesUntilFullRe
     blitXtgFullFrame(fb, pageBuffer, page.width, page.height, gfx.stride());
   } else {
     gfx.clear(false);
-    blitXtgMasked(fb, gfx.stride(), gfx.fbHeight(), pageBuffer, page.width, page.height, ox, oy);
+    blitXtgMasked(fb, gfx.stride(), pageBuffer, page.width, page.height, ox, oy);
   }
   const unsigned long blitMs = static_cast<unsigned long>(millis() - tBlit);
 
@@ -771,25 +877,24 @@ bool XtcBook::drawPage(Gfx& gfx, const uint32_t pageIndex, int& pagesUntilFullRe
   return true;
 }
 
-void XtcBook::prefetchForward(const uint32_t fromPageIndex, const int maxWidth, const int maxHeight) {
-  if (!opened || fromPageIndex == UINT32_MAX || fromPageIndex + 1 >= header.pageCount) {
+void XtcBook::prefetchPage(const uint32_t targetPage, const int maxWidth, const int maxHeight) {
+  if (!opened || targetPage >= header.pageCount) {
     return;
   }
-  const uint32_t nextPage = fromPageIndex + 1;
-  if (loadedPageIndex == nextPage && pageBuffer != nullptr) {
+  if (loadedPageIndex == targetPage && pageBuffer != nullptr) {
     return;
   }
   xtc::PageInfo nextInfo{};
-  if (readPageTableEntry(nextPage, nextInfo) != xtc::Error::Ok) {
+  if (readPageTableEntry(targetPage, nextInfo) != xtc::Error::Ok) {
     return;
   }
   if (maxWidth > 0 && maxHeight > 0 &&
       (static_cast<int>(nextInfo.width) > maxWidth || static_cast<int>(nextInfo.height) > maxHeight)) {
     return;
   }
-  const xtc::Error err = loadPageData(nextPage, nextInfo);
+  const xtc::Error err = loadPageData(targetPage, nextInfo);
   if (err != xtc::Error::Ok) {
-    LOG_DBG("XTC", "Prefetch page %lu failed: %s", static_cast<unsigned long>(nextPage), xtc::errorName(err));
+    LOG_DBG("XTC", "Prefetch page %lu failed: %s", static_cast<unsigned long>(targetPage), xtc::errorName(err));
     if (err == xtc::Error::ReadError || err == xtc::Error::FileNotFound) {
       closeFile();
     }
