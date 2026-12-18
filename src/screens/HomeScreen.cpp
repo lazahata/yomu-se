@@ -35,10 +35,19 @@ void HomeScreen::loop() {
   if (ui::statusMinuteChanged(shownMinute)) {
     requestUpdate();
   }
+  const bool hasContinue = itemCount == 4;
+  if (hasContinue && input.wasReleased(MappedInput::Button::Back)) {
+    LOG_DBG("HOME", "Continue (back)");
+    if (!screenManager.goToReader(settings.lastBookPath)) {
+      setNotice(uiText::tr().outOfMemory);
+    } else {
+      notice = nullptr;
+    }
+    return;
+  }
   if (ui::applyDelta(index, input.consumeNavigationDelta(), itemCount)) {
     requestUpdate();
   } else if (input.wasReleased(MappedInput::Button::Confirm)) {
-    const bool hasContinue = itemCount == 4;
     // Item order: [Continue?], Browse, File Transfer, Settings.
     const int i = index - (hasContinue ? 1 : 0);
     bool opened = false;
