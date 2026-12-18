@@ -9,6 +9,7 @@
 // displays the connection URL. Back ends the Wi-Fi session (restart).
 class FileTransferScreen final : public Screen {
   std::string ssid;
+  std::string displayedIp;
   FileTransferServer server;
   bool started = false;
   bool wifiWasUp = true;

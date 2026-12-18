@@ -6,6 +6,7 @@
 
 namespace xfer {
 
+constexpr uint32_t kSocketPollTimeoutMs = 500;
 constexpr uint32_t kChunkSocketTimeoutMs = 5000;
 
 void appendJsonEscaped(std::string& out, const char* s);
@@ -21,8 +22,10 @@ bool validEntryName(const std::string& name, bool forUpload);
 bool normalizePath(const char* raw, std::string* out, bool allowRoot);
 
 std::string partialFor(const std::string& dest);
+std::string backupFor(const std::string& dest);
 std::string metaFor(const std::string& dest);
 std::string metaTmpFor(const std::string& dest);
+std::string metaBakFor(const std::string& dest);
 void removeUploadArtifacts(const std::string& dest);
 
 bool parseU64Strict(const std::string& text, uint64_t* out);
@@ -43,7 +46,9 @@ struct RadioSnap {
 };
 RadioSnap radioSnap();
 
-bool writeAll(int fd, const uint8_t* data, size_t len);
+int readSome(int fd, uint8_t* data, size_t len, uint32_t timeoutMs = kChunkSocketTimeoutMs);
+bool writeAll(int fd, const uint8_t* data, size_t len, uint32_t timeoutMs = kChunkSocketTimeoutMs);
+void gracefulClose(int fd, bool drainInput);
 bool deleteDirContents(const char* path, int depth = 0);
 
 }  // namespace xfer

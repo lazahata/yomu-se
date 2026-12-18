@@ -16,8 +16,9 @@
 
 namespace {
 
-constexpr size_t kMaxHeaderBytes = 1536;
-constexpr size_t kMaxFormBodyBytes = 2048;
+constexpr size_t kMaxHeaderBytes = 4096;
+constexpr size_t kFallbackHeaderBytes = 2048;
+constexpr size_t kMaxFormBodyBytes = 4096;
 constexpr size_t kStreamBufSize = 4096;
 constexpr size_t kStreamFallbackBufSize = 1024;
 
@@ -43,6 +44,8 @@ const char* statusReason(const int status) {
       return "Internal Server Error";
     case 503:
       return "Service Unavailable";
+    case 507:
+      return "Insufficient Storage";
     default:
       return "OK";
   }
@@ -122,9 +125,32 @@ void HttpServer::collectHeaders(const char* const* names, const size_t count) {
 
 bool HttpServer::begin() {
   stop();
+
+  hdrBufCap = kMaxHeaderBytes;
+  hdrBuf = makeUniqueNoThrow<char[]>(hdrBufCap);
+  if (!hdrBuf) {
+    hdrBufCap = kFallbackHeaderBytes;
+    hdrBuf = makeUniqueNoThrow<char[]>(hdrBufCap);
+  }
+  streamBufCap = kStreamBufSize;
+  streamBuf = makeUniqueNoThrow<uint8_t[]>(streamBufCap);
+  if (!streamBuf) {
+    streamBufCap = kStreamFallbackBufSize;
+    streamBuf = makeUniqueNoThrow<uint8_t[]>(streamBufCap);
+  }
+  if (!hdrBuf || !streamBuf) {
+    LOG_ERR("HTTP", "OOM: server buffers");
+    stop();
+    return false;
+  }
+  reqArgs.reserve(8);
+  reqHeaders.reserve(4);
+  respHeaders.reserve(4);
+
   listenFd = socket(AF_INET, SOCK_STREAM, 0);
   if (listenFd < 0) {
     LOG_ERR("HTTP", "socket() failed (errno=%d)", errno);
+    stop();
     return false;
   }
 
@@ -142,14 +168,12 @@ bool HttpServer::begin() {
   addr.sin_port = htons(port);
   if (bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
     LOG_ERR("HTTP", "bind(%u) failed (errno=%d)", static_cast<unsigned>(port), errno);
-    close(listenFd);
-    listenFd = -1;
+    stop();
     return false;
   }
   if (listen(listenFd, 4) != 0) {
     LOG_ERR("HTTP", "listen() failed (errno=%d)", errno);
-    close(listenFd);
-    listenFd = -1;
+    stop();
     return false;
   }
   return true;
@@ -164,6 +188,10 @@ void HttpServer::stop() {
     close(listenFd);
     listenFd = -1;
   }
+  hdrBuf.reset();
+  hdrBufCap = 0;
+  streamBuf.reset();
+  streamBufCap = 0;
 }
 
 void HttpServer::resetRequestState() {
@@ -320,66 +348,59 @@ bool HttpServer::writeRaw(const uint8_t* data, const size_t len) {
   return xfer::writeAll(activeFd, data, len);
 }
 
-void HttpServer::handleRawRequest(const RawRoute& route, const uint8_t* preview, const size_t previewLen) {
+bool HttpServer::handleRawRequest(const RawRoute& route, const uint8_t* preview, const size_t previewLen) {
+  bool keepReading = true;
   if (route.handler.onStart) {
-    route.handler.onStart();
+    keepReading = route.handler.onStart();
   }
 
   uint64_t remaining = reqContentLength > 0 ? static_cast<uint64_t>(reqContentLength) : 0;
-  if (remaining > 0 && previewLen > 0) {
+  if (keepReading && remaining > 0 && previewLen > 0) {
     const size_t take = remaining < previewLen ? static_cast<size_t>(remaining) : previewLen;
     if (route.handler.onWrite) {
-      route.handler.onWrite(preview, take);
+      keepReading = route.handler.onWrite(preview, take);
     }
     remaining -= take;
   }
 
-  if (remaining > 0) {
-    size_t bufCap = kStreamBufSize;
-    auto buf = makeUniqueNoThrow<uint8_t[]>(bufCap);
-    if (!buf) {
-      bufCap = kStreamFallbackBufSize;
-      buf = makeUniqueNoThrow<uint8_t[]>(bufCap);
-    }
-    if (!buf) {
+  if (keepReading && remaining > 0) {
+    if (!streamBuf || streamBufCap == 0) {
       LOG_ERR("HTTP", "OOM: raw stream buffer");
       if (route.handler.onAbort) {
         route.handler.onAbort();
       }
       send(500, "application/json", "{\"error\":\"Out of memory\"}");
-      return;
+      return true;
     }
 
-    while (remaining > 0) {
-      xfer::pumpNetwork();
-      const size_t want = remaining < bufCap ? static_cast<size_t>(remaining) : bufCap;
-      const int n = recv(activeFd, buf.get(), want, 0);
+    while (keepReading && remaining > 0) {
+      const size_t want = remaining < streamBufCap ? static_cast<size_t>(remaining) : streamBufCap;
+      const int n = xfer::readSome(activeFd, streamBuf.get(), want, xfer::kChunkSocketTimeoutMs);
       if (n <= 0) {
-        if (n < 0 && errno == EINTR) {
-          continue;
-        }
         if (route.handler.onAbort) {
           route.handler.onAbort();
         }
-        return;
+        return false;
       }
       if (route.handler.onWrite) {
-        route.handler.onWrite(buf.get(), static_cast<size_t>(n));
+        keepReading = route.handler.onWrite(streamBuf.get(), static_cast<size_t>(n));
       }
       remaining -= static_cast<uint64_t>(n);
     }
   }
 
-  if (route.handler.onEnd) {
+  const bool earlyStop = !keepReading && remaining > 0;
+  if (!earlyStop && route.handler.onEnd) {
     route.handler.onEnd();
   }
   if (route.handler.onRespond) {
     route.handler.onRespond();
   }
+  return earlyStop;
 }
 
 void HttpServer::handleClient() {
-  if (listenFd < 0) {
+  if (listenFd < 0 || !hdrBuf || hdrBufCap == 0) {
     return;
   }
 
@@ -390,68 +411,72 @@ void HttpServer::handleClient() {
 
   const int one = 1;
   (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  const timeval tv{static_cast<time_t>(xfer::kChunkSocketTimeoutMs / 1000),
-                   static_cast<suseconds_t>((xfer::kChunkSocketTimeoutMs % 1000) * 1000)};
+  // Short socket poll slice so readSome/writeAll feed the WDT between stalls.
+  const timeval tv{static_cast<time_t>(xfer::kSocketPollTimeoutMs / 1000),
+                   static_cast<suseconds_t>((xfer::kSocketPollTimeoutMs % 1000) * 1000)};
   (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
   activeFd = fd;
   resetRequestState();
 
-  char hdrBuf[kMaxHeaderBytes];
+  char* const hdr = hdrBuf.get();
   size_t totalRead = 0;
   const char* hdrEnd = nullptr;
-  while (totalRead < sizeof(hdrBuf)) {
-    xfer::pumpNetwork();
-    const int n = recv(fd, hdrBuf + totalRead, sizeof(hdrBuf) - totalRead, 0);
+  const unsigned long hdrStartMs = millis();
+  while (totalRead < hdrBufCap) {
+    const unsigned long elapsed = millis() - hdrStartMs;
+    if (elapsed >= xfer::kChunkSocketTimeoutMs) {
+      break;
+    }
+    const int n = xfer::readSome(fd, reinterpret_cast<uint8_t*>(hdr + totalRead), hdrBufCap - totalRead,
+                                 xfer::kChunkSocketTimeoutMs - static_cast<uint32_t>(elapsed));
     if (n <= 0) {
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
       break;
     }
     totalRead += static_cast<size_t>(n);
-    hdrEnd = findHeaderEnd(hdrBuf, totalRead);
+    hdrEnd = findHeaderEnd(hdr, totalRead);
     if (hdrEnd) {
       break;
     }
   }
 
   if (!hdrEnd) {
-    if (totalRead >= sizeof(hdrBuf)) {
+    const bool tooLarge = totalRead >= hdrBufCap;
+    if (tooLarge) {
       send(431, "text/plain", "Headers too large");
     }
-    close(fd);
+    xfer::gracefulClose(fd, tooLarge);
     activeFd = -1;
     return;
   }
 
-  const size_t headerBlockLen = static_cast<size_t>(hdrEnd - hdrBuf);
+  const size_t headerBlockLen = static_cast<size_t>(hdrEnd - hdr);
   const size_t bodyOffset = headerBlockLen + 4;
-  const uint8_t* preview = reinterpret_cast<const uint8_t*>(hdrBuf + bodyOffset);
+  const uint8_t* preview = reinterpret_cast<const uint8_t*>(hdr + bodyOffset);
   const size_t previewLen = totalRead - bodyOffset;
 
   // Parse request line: METHOD SP TARGET SP HTTP/1.x\r\n
-  const char* firstCrlf = static_cast<const char*>(memchr(hdrBuf, '\r', headerBlockLen));
+  const char* firstCrlf = static_cast<const char*>(memchr(hdr, '\r', headerBlockLen));
   if (!firstCrlf || firstCrlf + 1 >= hdrEnd || firstCrlf[1] != '\n') {
     send(400, "text/plain", "Bad request");
     close(fd);
     activeFd = -1;
     return;
   }
-  const size_t reqLineLen = static_cast<size_t>(firstCrlf - hdrBuf);
-  const char* sp1 = static_cast<const char*>(memchr(hdrBuf, ' ', reqLineLen));
+  const size_t reqLineLen = static_cast<size_t>(firstCrlf - hdr);
+  const char* sp1 = static_cast<const char*>(memchr(hdr, ' ', reqLineLen));
   if (!sp1) {
     send(400, "text/plain", "Bad request");
     close(fd);
     activeFd = -1;
     return;
   }
-  const size_t methodLen = static_cast<size_t>(sp1 - hdrBuf);
+  const size_t methodLen = static_cast<size_t>(sp1 - hdr);
   HttpMethod method = HttpMethod::Other;
-  if (methodLen == 3 && memcmp(hdrBuf, "GET", 3) == 0) {
+  if (methodLen == 3 && memcmp(hdr, "GET", 3) == 0) {
     method = HttpMethod::Get;
-  } else if (methodLen == 4 && memcmp(hdrBuf, "POST", 4) == 0) {
+  } else if (methodLen == 4 && memcmp(hdr, "POST", 4) == 0) {
     method = HttpMethod::Post;
   }
 
@@ -538,8 +563,8 @@ void HttpServer::handleClient() {
   // Raw streaming routes (e.g. POST /api/upload/chunk) bypass body buffering.
   for (const auto& rr : rawRoutes) {
     if (rr.method == method && rr.uri == uri) {
-      handleRawRequest(rr, preview, previewLen);
-      close(fd);
+      const bool earlyStop = handleRawRequest(rr, preview, previewLen);
+      xfer::gracefulClose(fd, earlyStop);
       activeFd = -1;
       return;
     }
@@ -552,7 +577,7 @@ void HttpServer::handleClient() {
   if (method == HttpMethod::Post && isFormUrlEncoded && reqContentLength > 0) {
     if (static_cast<size_t>(reqContentLength) > kMaxFormBodyBytes) {
       send(413, "text/plain", "Body too large");
-      close(fd);
+      xfer::gracefulClose(fd, true);
       activeFd = -1;
       return;
     }
@@ -564,12 +589,9 @@ void HttpServer::handleClient() {
       memcpy(&formBody[0], preview, got);
     }
     while (got < bodyLen) {
-      xfer::pumpNetwork();
-      const int n = recv(fd, &formBody[got], bodyLen - got, 0);
+      const int n = xfer::readSome(fd, reinterpret_cast<uint8_t*>(&formBody[got]), bodyLen - got,
+                                   xfer::kChunkSocketTimeoutMs);
       if (n <= 0) {
-        if (n < 0 && errno == EINTR) {
-          continue;
-        }
         close(fd);
         activeFd = -1;
         return;

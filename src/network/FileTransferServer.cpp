@@ -14,6 +14,7 @@
 #include <string>
 
 #include "app/BookProgress.h"
+#include "app/SdLog.h"
 #include "app/Settings.h"
 #include "app/Version.h"
 #include "network/HttpServer.h"
@@ -34,14 +35,21 @@ void FileTransferServer::sendJson(const int status, const char* body) const {
 }
 
 bool FileTransferServer::begin() {
+  // Keep SD log writes buffered in RAM for the whole transfer session so
+  // [XFER] log lines never thrash SdFat's sector cache or open /.yomu/log.txt
+  // during card errors or remounts.
+  sdlog::setDeferred(true);
+
   server = makeUniqueNoThrow<HttpServer>(80);
   if (!server) {
+    sdlog::setDeferred(false);
     LOG_ERR("XFER", "OOM: HttpServer");
     return false;
   }
 
   if (!uploads.attach(*server)) {
     server.reset();
+    sdlog::setDeferred(false);
     return false;
   }
 
@@ -59,6 +67,7 @@ bool FileTransferServer::begin() {
   if (!server->begin()) {
     uploads.stop();
     server.reset();
+    sdlog::setDeferred(false);
     return false;
   }
 
@@ -92,6 +101,8 @@ void FileTransferServer::stop() {
     server.reset();
   }
   LOG_INF("XFER", "Server stopped");
+  sdlog::setDeferred(false);
+  sdlog::flush();
 }
 
 void FileTransferServer::handleClient() {
@@ -180,6 +191,10 @@ void FileTransferServer::handleTime() {
   }
 
   if (hasOffset && (settings.clockUtcOffsetQ != newOffsetQ || settings.clockHasBeenSynced != newTzMode)) {
+    if (!uploads.ensureStorageReady()) {
+      sendJson(503, "{\"ok\":false,\"error\":\"SD card unavailable\"}");
+      return;
+    }
     const uint8_t prevQ = settings.clockUtcOffsetQ;
     const uint8_t prevMode = settings.clockHasBeenSynced;
     settings.clockUtcOffsetQ = newOffsetQ;
@@ -201,7 +216,11 @@ void FileTransferServer::handleTime() {
   sendJson(200, json);
 }
 
-void FileTransferServer::handleFileList() const {
+void FileTransferServer::handleFileList() {
+  if (!uploads.ensureStorageReady()) {
+    sendJson(503, "{\"error\":\"SD card unavailable\"}");
+    return;
+  }
   std::string path;
   const std::string rawArg = server->hasArg("path") ? server->arg("path") : std::string("/");
   if (!xfer::normalizePath(rawArg.c_str(), &path, true)) {
@@ -271,7 +290,11 @@ void FileTransferServer::handleFileList() const {
   (void)server->endChunked();
 }
 
-void FileTransferServer::handleDownload() const {
+void FileTransferServer::handleDownload() {
+  if (!uploads.ensureStorageReady()) {
+    server->send(503, "text/plain", "SD card unavailable");
+    return;
+  }
   if (!server->hasArg("path")) {
     server->send(400, "text/plain", "Missing path");
     return;
@@ -334,7 +357,11 @@ void FileTransferServer::handleDownload() const {
   }
 }
 
-void FileTransferServer::handleMkdir() const {
+void FileTransferServer::handleMkdir() {
+  if (!uploads.ensureStorageReady()) {
+    server->send(503, "text/plain", "SD card unavailable");
+    return;
+  }
   if (!server->hasArg("name")) {
     server->send(400, "text/plain", "Missing name");
     return;
@@ -358,7 +385,11 @@ void FileTransferServer::handleMkdir() const {
   }
 }
 
-void FileTransferServer::handleRename() const {
+void FileTransferServer::handleRename() {
+  if (!uploads.ensureStorageReady()) {
+    server->send(503, "text/plain", "SD card unavailable");
+    return;
+  }
   if (!server->hasArg("path") || !server->hasArg("name")) {
     server->send(400, "text/plain", "Missing path or name");
     return;
@@ -387,7 +418,11 @@ void FileTransferServer::handleRename() const {
   }
 }
 
-void FileTransferServer::handleMove() const {
+void FileTransferServer::handleMove() {
+  if (!uploads.ensureStorageReady()) {
+    server->send(503, "text/plain", "SD card unavailable");
+    return;
+  }
   if (!server->hasArg("path") || !server->hasArg("dest")) {
     server->send(400, "text/plain", "Missing path or dest");
     return;
@@ -415,7 +450,11 @@ void FileTransferServer::handleMove() const {
   }
 }
 
-void FileTransferServer::handleDelete() const {
+void FileTransferServer::handleDelete() {
+  if (!uploads.ensureStorageReady()) {
+    server->send(503, "text/plain", "SD card unavailable");
+    return;
+  }
   if (!server->hasArg("path")) {
     server->send(400, "text/plain", "Missing path");
     return;

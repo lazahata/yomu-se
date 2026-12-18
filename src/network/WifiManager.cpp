@@ -16,6 +16,7 @@ WifiManager wifiManager;
 
 namespace {
 
+constexpr uint32_t kAutoReconnectBackoffMs = 1500;
 esp_netif_t* s_staNetif = nullptr;
 
 bool isFatalDisconnectReason(const uint8_t reason) {
@@ -59,7 +60,14 @@ void WifiManager::onEvent(void* arg, const char* base, const int32_t id, void* d
       self->ipAddr = 0;
       self->lastDisconnectReason = reason;
       if (self->autoReconnect) {
-        (void)esp_wifi_connect();
+        const uint32_t now = static_cast<uint32_t>(millis());
+        if (now - self->lastReconnectMs >= kAutoReconnectBackoffMs) {
+          self->lastReconnectMs = now;
+          self->reconnectPending = false;
+          (void)esp_wifi_connect();
+        } else {
+          self->reconnectPending = true;
+        }
       } else if (self->connecting) {
         if (isFatalDisconnectReason(reason) || self->connectRetries >= 2) {
           self->connecting = false;
@@ -79,6 +87,7 @@ void WifiManager::onEvent(void* arg, const char* base, const int32_t id, void* d
       self->connected = true;
       self->connecting = false;
       self->connectFailed = false;
+      self->reconnectPending = false;
     } else if (id == IP_EVENT_STA_LOST_IP) {
       self->connected = false;
       self->ipAddr = 0;
@@ -239,6 +248,7 @@ void WifiManager::connect(const char* ssid, const char* password, const unsigned
     return;
   }
   autoReconnect = false;
+  reconnectPending = false;
   connecting = false;
   connected = false;
   connectFailed = false;
@@ -282,6 +292,7 @@ void WifiManager::connect(const char* ssid, const char* password, const unsigned
 
 void WifiManager::abortConnect() {
   autoReconnect = false;
+  reconnectPending = false;
   connecting = false;
   if (started) {
     (void)esp_wifi_disconnect();
@@ -320,9 +331,22 @@ void WifiManager::prepareForTransfer() {
   }
   (void)esp_wifi_set_ps(WIFI_PS_NONE);
   autoReconnect = true;
+  reconnectPending = false;
   // Dial back from 19.5 dBm max PA bursts on battery so the 3.3V rail and
   // shared SPI SD bus stay clean during sustained writes (60 = 15 dBm in 0.25 dBm steps).
   (void)esp_wifi_set_max_tx_power(60);
+}
+
+void WifiManager::pollReconnect() {
+  if (!started || !autoReconnect || connected || !reconnectPending) {
+    return;
+  }
+  const uint32_t now = static_cast<uint32_t>(millis());
+  if (now - lastReconnectMs >= kAutoReconnectBackoffMs) {
+    reconnectPending = false;
+    lastReconnectMs = now;
+    (void)esp_wifi_connect();
+  }
 }
 
 bool WifiManager::isActive() const { return started; }
@@ -365,6 +389,7 @@ std::string WifiManager::connectedSsid() const { return connected ? currentSsid 
 
 void WifiManager::disconnect() {
   autoReconnect = false;
+  reconnectPending = false;
   connecting = false;
   connected = false;
   scanRunning = false;

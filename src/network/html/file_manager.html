@@ -261,6 +261,7 @@ let activeUploadDir = "/";
 let activeUploadName = "";
 let retryTimer = null;
 let retryResolve = null;
+let wakeLock = null;
 let uploadLocked = false;
 let uploadGeneration = 0;
 let listGeneration = 0;
@@ -276,6 +277,8 @@ const TARGET_CHUNK_SECS = 1.5;
 const MIN_TIMEOUT_MS = 10000;
 const DEFAULT_TIMEOUT_MS = 20000;
 const MAX_TIMEOUT_MS = 60000;
+const FORM_TIMEOUT_MS = 15000;
+const COMMIT_IDLE_TIMEOUT_MS = 15000;
 const ICO_DIR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 012-2h5l2 2h7a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>';
 const ICO_FILE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z"/><path d="M14 3v5h5"/></svg>';
 
@@ -287,12 +290,28 @@ function status(msg, kind) {
 
 function uploadBusy() { return activeUpload || retryTimer || uploadLocked; }
 
+function acquireWakeLock() {
+  if (!navigator.wakeLock || !navigator.wakeLock.request || wakeLock) return;
+  navigator.wakeLock.request("screen").then(lock => {
+    wakeLock = lock;
+    lock.addEventListener("release", () => { if (wakeLock === lock) wakeLock = null; });
+  }).catch(() => {});
+}
+
+function releaseWakeLock() {
+  if (!wakeLock) return;
+  const lock = wakeLock;
+  wakeLock = null;
+  lock.release().catch(() => {});
+}
+
 function resetUploadUi() {
   uploadGeneration++;
   uploadLocked = false;
   activeUpload = null;
   activeUploadId = 0;
   activeUploadName = "";
+  releaseWakeLock();
   if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
   // Wake a backoff that is still pending so the upload loop can notice the
   // generation changed and unwind instead of hanging on a dead timer.
@@ -323,7 +342,7 @@ function renderCrumbs() {
     const b = document.createElement("button");
     b.className = "crumb";
     b.textContent = label;
-    b.onclick = () => { path = target; load(); };
+    b.onclick = () => { if (uploadBusy()) return; path = target; load(); };
     nav.appendChild(b);
   };
   const addSep = () => {
@@ -364,11 +383,23 @@ function actionBtn(label, onClick, extra) {
   return b;
 }
 
+function fetchWithTimeout(url, options, timeoutMs) {
+  if (typeof AbortController === "undefined") {
+    return fetch(url, options);
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const opts = Object.assign({}, options || {}, { signal: ctrl.signal });
+  return fetch(url, opts).finally(() => clearTimeout(timer));
+}
+
 function load() {
+  if (uploadBusy()) return;
   const generation = ++listGeneration;
   renderCrumbs();
   const attemptFetch = (attempt) => {
-    fetch("/api/files?path=" + encodeURIComponent(path), {cache: "no-store"})
+    if (generation !== listGeneration || uploadBusy()) return;
+    fetchWithTimeout("/api/files?path=" + encodeURIComponent(path), {cache: "no-store"}, FORM_TIMEOUT_MS)
       .then(r => {
         if (!r.ok) {
           return r.text().then(t => {
@@ -411,7 +442,7 @@ function load() {
           actions.className = "actions";
           const full = (path === "/" ? "" : path) + "/" + item.name;
           if (item.isDirectory) {
-            name.onclick = () => { path = full; load(); };
+            name.onclick = () => { if (uploadBusy()) return; path = full; load(); };
           } else {
             const dl = document.createElement("a");
             dl.className = "btn";
@@ -480,19 +511,66 @@ const sleep = (ms) => new Promise(r => {
   retryTimer = setTimeout(() => { retryTimer = null; retryResolve = null; r(); }, ms);
 });
 
-function postForm(url, fields) {
+function postForm(url, fields, timeoutMs) {
   const body = Object.keys(fields)
     .map(k => encodeURIComponent(k) + "=" + encodeURIComponent(fields[k]))
     .join("&");
-  return fetch(url, {
+  return fetchWithTimeout(url, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: body
-  }).then(r => r.text().then(t => {
+    body: body,
+    cache: "no-store"
+  }, timeoutMs || FORM_TIMEOUT_MS).then(r => r.text().then(t => {
     let json = null;
     try { json = JSON.parse(t); } catch (e) {}
     return { status: r.status, json: json, text: t };
   })).catch(() => ({ status: 0, json: null, text: "" }));
+}
+
+// Streams /api/upload/commit with a rolling inactivity timeout so 1-byte
+// verification keep-alives keep large files alive while a dead link fails fast.
+async function postCommit(uploadId) {
+  if (typeof AbortController === "undefined" || typeof TextDecoder === "undefined") {
+    return postForm("/api/upload/commit", { id: uploadId }, 90000);
+  }
+  const ctrl = new AbortController();
+  let timer = null;
+  const bump = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => ctrl.abort(), COMMIT_IDLE_TIMEOUT_MS);
+  };
+  bump();
+  try {
+    const r = await fetch("/api/upload/commit", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: "id=" + encodeURIComponent(uploadId),
+      cache: "no-store",
+      signal: ctrl.signal
+    });
+    let text = "";
+    if (r.body && r.body.getReader) {
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      while (true) {
+        bump();
+        const part = await reader.read();
+        if (part.done) break;
+        if (part.value) text += dec.decode(part.value, { stream: true });
+      }
+      text += dec.decode();
+    } else {
+      bump();
+      text = await r.text();
+    }
+    let json = null;
+    try { json = JSON.parse(text); } catch (e) {}
+    return { status: r.status, json: json, text: text };
+  } catch (e) {
+    return { status: 0, json: null, text: "" };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 // Resolves instead of rejecting: every outcome here is a retry decision, not
@@ -549,6 +627,7 @@ async function upload(file) {
   const generation = ++uploadGeneration;
   const live = () => generation === uploadGeneration;
   uploadLocked = true;
+  acquireWakeLock();
   const dir = path;
   activeUploadDir = dir;
   activeUploadName = file.name;
@@ -608,7 +687,7 @@ async function upload(file) {
       if (resync.status === 200 && resync.json && resync.json.id) {
         return resync.json;
       }
-      if (resync.status >= 400 && resync.status < 500) {
+      if (resync.status === 507 || (resync.status >= 400 && resync.status < 500)) {
         fail((resync.json && resync.json.error) || "Device would not accept that file");
         return null;
       }
@@ -622,6 +701,10 @@ async function upload(file) {
 
   let opened = await begin();
   if (!live()) return;
+  if (opened.status === 507) {
+    fail((opened.json && opened.json.error) || "Not enough space on SD card");
+    return;
+  }
   if (opened.status === 0 || opened.status >= 500) {
     const recovered = await resyncWithBackoff("Connecting to device…");
     if (!recovered) return;
@@ -710,6 +793,10 @@ async function upload(file) {
         fail("Another upload took over on the device");
         return;
       }
+      if (reply.status === 507) {
+        fail((reply.json && reply.json.error) || "Not enough space on SD card");
+        return;
+      }
       if (reply.status >= 400 && reply.status < 500 && reply.status !== 409 && reply.status !== 422) {
         fail((reply.json && reply.json.error) || "Upload rejected");
         return;
@@ -732,7 +819,7 @@ async function upload(file) {
         if (!live()) return;
         if (check.status === 200 && check.json && check.json.id) {
           resync = check.json;
-        } else if (check.status >= 400 && check.status < 500) {
+        } else if (check.status === 507 || (check.status >= 400 && check.status < 500)) {
           fail((check.json && check.json.error) || "Device would not accept that file");
           return;
         }
@@ -763,7 +850,7 @@ async function upload(file) {
 
     dropZone.querySelector(".drop-sub").textContent = "verifying on card";
     status("Verifying on device…");
-    const done = await postForm("/api/upload/commit", { id: uploadId });
+    const done = await postCommit(uploadId);
     if (!live()) return;
     if (done.status === 200 && done.json && done.json.ok) {
       resetUploadUi();
@@ -827,11 +914,16 @@ function cancelUpload() {
 }
 
 function postAction(url, body, okMsg) {
-  return fetch(url, {
+  if (uploadBusy()) {
+    status("Wait for the upload to finish", "bad");
+    return Promise.resolve();
+  }
+  return fetchWithTimeout(url, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: body
-  })
+    body: body,
+    cache: "no-store"
+  }, FORM_TIMEOUT_MS)
     .then(r => r.text().then(t => {
       if (!r.ok) throw new Error(t || ("HTTP " + r.status));
       if (okMsg) status(okMsg, "ok");
@@ -841,24 +933,28 @@ function postAction(url, body, okMsg) {
 }
 
 function mkdir() {
+  if (uploadBusy()) { status("Wait for the upload to finish", "bad"); return; }
   const name = prompt("Folder name:");
   if (!name) return;
   postAction("/mkdir", "name=" + encodeURIComponent(name) + "&path=" + encodeURIComponent(path));
 }
 
 function rename(fullPath, oldName) {
+  if (uploadBusy()) { status("Wait for the upload to finish", "bad"); return; }
   const name = prompt("New name:", oldName);
   if (!name || name === oldName) return;
   postAction("/rename", "path=" + encodeURIComponent(fullPath) + "&name=" + encodeURIComponent(name));
 }
 
 function move_(fullPath) {
+  if (uploadBusy()) { status("Wait for the upload to finish", "bad"); return; }
   const dest = prompt("Destination folder (e.g. /Books):", path);
   if (!dest) return;
   postAction("/move", "path=" + encodeURIComponent(fullPath) + "&dest=" + encodeURIComponent(dest));
 }
 
 function del_(fullPath) {
+  if (uploadBusy()) { status("Wait for the upload to finish", "bad"); return; }
   if (!confirm("Delete " + fullPath + "?")) return;
   postAction("/delete", "path=" + encodeURIComponent(fullPath), "Deleted " + fullPath);
 }
@@ -955,11 +1051,13 @@ function syncClock(includeBrowserTz, announce) {
 }
 
 document.getElementById("syncClock").onclick = () => {
+  if (uploadBusy()) { status("Wait for the upload to finish", "bad"); return; }
   tzTouched = true;
   syncClock(true, true);
 };
 
 tzSelect.onchange = () => {
+  if (uploadBusy()) { status("Wait for the upload to finish", "bad"); return; }
   tzTouched = true;
   const q = +tzSelect.value;
   postForm("/api/time", { offsetQ: q, manual: 1 }).then(res => {
@@ -975,27 +1073,33 @@ tzSelect.onchange = () => {
   });
 };
 
-fetch("/api/status", { cache: "no-store" }).then(r => r.json()).then(s => {
-  const bits = ["yomu"];
-  if (s.version) bits.push(s.version);
-  if (s.ssid) bits.push(s.ssid);
-  if (s.ip) bits.push(s.ip);
-  document.getElementById("foot").textContent = bits.join("  ·  ");
-  if (!tzTouched && s.utcOffsetQ !== undefined) tzSelect.value = String(s.utcOffsetQ);
-  if (s.rtc === false) {
-    clockRtcAvailable = false;
-    clockSub.textContent = "RTC unavailable";
-    if (!tzTouched && !s.tzManual && s.utcOffsetQ !== browserOffsetQ()) {
-      syncClock(true, false);
+// Serialize initial requests so the single-threaded device isn't hit with
+// concurrent /api/status, /api/time, and /api/files connections on page load.
+fetchWithTimeout("/api/status", { cache: "no-store" }, 10000)
+  .then(r => r.json())
+  .then(s => {
+    const bits = ["yomu"];
+    if (s.version) bits.push(s.version);
+    if (s.ssid) bits.push(s.ssid);
+    if (s.ip) bits.push(s.ip);
+    document.getElementById("foot").textContent = bits.join("  ·  ");
+    if (!tzTouched && s.utcOffsetQ !== undefined) tzSelect.value = String(s.utcOffsetQ);
+    if (s.rtc === false) {
+      clockRtcAvailable = false;
+      clockSub.textContent = "RTC unavailable";
+      if (!tzTouched && !s.tzManual && s.utcOffsetQ !== browserOffsetQ()) {
+        return syncClock(true, false);
+      }
+      return;
     }
-    return;
-  }
-  syncClock(!tzTouched && !s.tzManual, false);
-}).catch(() => {
-  clockSub.textContent = "Sync failed";
-});
-
-load();
+    return syncClock(!tzTouched && !s.tzManual, false);
+  })
+  .catch(() => {
+    clockSub.textContent = "Sync failed";
+  })
+  .finally(() => {
+    load();
+  });
 </script>
 </body>
 </html>

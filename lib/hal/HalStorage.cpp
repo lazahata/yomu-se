@@ -10,6 +10,7 @@
 #include <driver/gpio.h>
 
 #include <algorithm>
+#include <string>
 
 #include "X3Spi.h"
 
@@ -36,6 +37,9 @@ class IdfSdSpiDriver : public SdSpiBaseClass {
     if (!dev) {
       dev = x3spi::sdDevice(clockHz);
     }
+    if ((++wdtCounter & 0x3Fu) == 0) {
+      feedLoopWDT();
+    }
     x3spi::acquire(dev);
   }
 
@@ -59,6 +63,7 @@ class IdfSdSpiDriver : public SdSpiBaseClass {
 
  private:
   uint32_t clockHz = 400000;
+  uint32_t wdtCounter = 0;
   spi_device_handle_t dev = nullptr;
 };
 
@@ -74,11 +79,13 @@ void pinOutput(const int8_t pin, const int level) {
 }
 
 void cutSdRail() {
+  feedLoopWDT();
   pinOutput(x3::kSdCs, 0);
   gpio_hold_dis(static_cast<gpio_num_t>(x3::kSdPowerPin));
   pinOutput(x3::kSdPowerPin, 0);
   delay(60);
   gpio_set_level(static_cast<gpio_num_t>(x3::kSdCs), 1);
+  feedLoopWDT();
 }
 
 }  // namespace
@@ -141,6 +148,7 @@ void HalStorage::shutdown() {
 }
 
 bool HalStorage::remount(const uint32_t spiHz, const bool powerCycle) {
+  feedLoopWDT();
   if (!powerCycle && initialized) {
     syncFilesystem();
   }
@@ -151,13 +159,32 @@ bool HalStorage::remount(const uint32_t spiHz, const bool powerCycle) {
     cutSdRail();
   }
   if (begin()) {
+    feedLoopWDT();
     return true;
   }
   if (!powerCycle) {
     cutSdRail();
-    return begin();
+    const bool ok = begin();
+    feedLoopWDT();
+    return ok;
   }
+  feedLoopWDT();
   return false;
+}
+
+bool HalStorage::getFreeBytes(uint64_t* out) {
+  if (!initialized || !out) {
+    return false;
+  }
+  feedLoopWDT();
+  const int32_t freeClusters = g_sd.vol()->freeClusterCount();
+  const uint32_t bpc = g_sd.vol()->bytesPerCluster();
+  feedLoopWDT();
+  if (freeClusters < 0 || bpc == 0) {
+    return false;
+  }
+  *out = static_cast<uint64_t>(freeClusters) * static_cast<uint64_t>(bpc);
+  return true;
 }
 
 size_t HalStorage::readFileToBuffer(const char* path, char* buffer, const size_t bufferSize) {
@@ -203,10 +230,26 @@ bool HalStorage::writeFileAtomic(const char* path, const char* tmpPath, const vo
     g_sd.remove(tmpPath);
     return false;
   }
-  g_sd.remove(path);
+  // Preserve the previous file under a backup name until the replacement is in place.
+  const std::string bakPath = std::string(path) + ".bak";
+  bool backedUp = false;
+  if (g_sd.exists(path)) {
+    g_sd.remove(bakPath.c_str());
+    if (g_sd.rename(path, bakPath.c_str())) {
+      backedUp = true;
+    } else {
+      g_sd.remove(path);
+    }
+  }
   if (!g_sd.rename(tmpPath, path)) {
     g_sd.remove(tmpPath);
+    if (backedUp) {
+      g_sd.rename(bakPath.c_str(), path);
+    }
     return false;
+  }
+  if (backedUp) {
+    g_sd.remove(bakPath.c_str());
   }
   return true;
 }

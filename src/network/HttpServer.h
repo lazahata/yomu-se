@@ -3,19 +3,22 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 enum class HttpMethod : uint8_t { Get, Post, Other };
 
 // Minimal single-threaded HTTP/1.1 server over lwIP sockets.
-// Polled synchronously from the main loop (zero extra task stack, zero
-// permanent per-connection buffers).
+// Polled synchronously from the main loop (zero extra task stack, reusable
+// request/stream buffers).
 class HttpServer {
  public:
   struct RawHandler {
-    std::function<void()> onStart;
-    std::function<void(const uint8_t*, size_t)> onWrite;
+    // Return false from onStart/onWrite to stop reading the remaining body and
+    // go straight to onRespond with a graceful close.
+    std::function<bool()> onStart;
+    std::function<bool(const uint8_t*, size_t)> onWrite;
     std::function<void()> onEnd;
     std::function<void()> onAbort;
     std::function<void()> onRespond;
@@ -87,9 +90,14 @@ class HttpServer {
   std::vector<KeyValue> reqHeaders;
   std::vector<KeyValue> respHeaders;
 
+  std::unique_ptr<char[]> hdrBuf;
+  size_t hdrBufCap = 0;
+  std::unique_ptr<uint8_t[]> streamBuf;
+  size_t streamBufCap = 0;
+
   void resetRequestState();
   bool isCollectedHeader(const char* name, size_t nameLen) const;
   void parseQueryParams(const char* data, size_t len);
   bool sendStatusAndHeaders(int status, const char* contentType, const char* lengthLine);
-  void handleRawRequest(const RawRoute& route, const uint8_t* preview, size_t previewLen);
+  bool handleRawRequest(const RawRoute& route, const uint8_t* preview, size_t previewLen);
 };

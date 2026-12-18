@@ -15,6 +15,7 @@
 void FileTransferScreen::onEnter() {
   Screen::onEnter();
   wifiManager.prepareForTransfer();
+  displayedIp = wifiManager.localIp();
   started = server.begin();
   if (!started) {
     LOG_ERR("XFER", "Failed to start file transfer server");
@@ -38,6 +39,7 @@ void FileTransferScreen::onBeforeSleep() {
 
 void FileTransferScreen::loop() {
   if (started) {
+    wifiManager.pollReconnect();
     server.handleClient();
     const bool up = wifiManager.isConnected();
     if (wifiWasUp && !up) {
@@ -50,9 +52,16 @@ void FileTransferScreen::loop() {
         LOG_ERR("XFER", "Wi-Fi dropped status=%d rssi=%d usb=%d heap=%u", radio.status, radio.rssi, radio.usb,
                 radio.heap);
       }
-    } else if (!wifiWasUp && up && wifiDropLogged) {
-      wifiDropLogged = false;
-      LOG_INF("XFER", "Wi-Fi back rssi=%d", wifiManager.rssi());
+    } else if (!wifiWasUp && up) {
+      if (wifiDropLogged) {
+        wifiDropLogged = false;
+        LOG_INF("XFER", "Wi-Fi back rssi=%d", wifiManager.rssi());
+      }
+      const std::string ip = wifiManager.localIp();
+      if (ip != displayedIp) {
+        displayedIp = ip;
+        requestUpdate();
+      }
     }
     wifiWasUp = up;
   }

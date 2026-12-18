@@ -18,6 +18,7 @@ namespace {
 // much re-send; the cost is one tiny file rewrite per stride.
 constexpr uint64_t kMetaStride = 1024ull * 1024;
 constexpr uint64_t kMaxChunkBytes = 4ull * 1024 * 1024;
+constexpr uint64_t kFreeSpaceHeadroom = 64ull * 1024;
 constexpr uint32_t kWriteErrorRetryMs = 350;
 constexpr uint32_t kRecoveryRetryMs = 700;
 const char kChunkUri[] = "/api/upload/chunk";
@@ -39,8 +40,8 @@ bool UploadSession::attach(HttpServer& httpServer) {
   server->collectHeaders(kCollectedHeaders, 3);
 
   HttpServer::RawHandler raw;
-  raw.onStart = [this]() { chunkStart(); };
-  raw.onWrite = [this](const uint8_t* data, size_t len) { chunkWrite(data, len); };
+  raw.onStart = [this]() { return chunkStart(); };
+  raw.onWrite = [this](const uint8_t* data, size_t len) { return chunkWrite(data, len); };
   raw.onEnd = [this]() { chunkEnd(); };
   raw.onAbort = [this]() { chunkAbort(); };
   raw.onRespond = [this]() { sendChunkResponse(); };
@@ -55,11 +56,20 @@ bool UploadSession::attach(HttpServer& httpServer) {
 }
 
 void UploadSession::stop() {
-  sdlog::setDeferred(false);
   // Keep `.part` and the sidecar so an interrupted transfer resumes on next begin().
   closeUpload();
   pacer.stop();
   server = nullptr;
+}
+
+bool UploadSession::ensureStorageReady() {
+  if (!Storage.ready()) {
+    pacer.requestRecovery();
+  }
+  if (pacer.needsBusAction()) {
+    applyPendingPacerAction();
+  }
+  return Storage.ready();
 }
 
 bool UploadSession::conflictsWith(const std::string& normPath) const {
@@ -256,7 +266,10 @@ UploadSession::VerifyResult UploadSession::verifyPartialOnCard() {
     cardCrc = xfer::crc32Feed(cardCrc, buf.get(), static_cast<size_t>(got));
     pos += static_cast<uint64_t>(got);
     if (pos >= nextKeepAlive) {
-      server->sendChunk(" ", 1);
+      if (!server->sendChunk(" ", 1)) {
+        LOG_INF("XFER", "Verify client disconnected at %llu", static_cast<unsigned long long>(pos));
+        return VerifyResult::ClientGone;
+      }
       nextKeepAlive = pos + (1024ull * 1024);
     }
     xfer::pumpNetwork();
@@ -274,16 +287,44 @@ bool UploadSession::publishPartial() {
   if (upload.partialPath.empty() || upload.destPath.empty()) {
     return false;
   }
-  if (Storage.exists(upload.destPath.c_str()) && !Storage.remove(upload.destPath.c_str())) {
-    LOG_ERR("XFER", "Failed to replace %s", upload.destPath.c_str());
-    return false;
+  const std::string bakPath = xfer::backupFor(upload.destPath);
+  bool backedUp = false;
+  if (Storage.exists(upload.destPath.c_str())) {
+    Storage.remove(bakPath.c_str());
+    if (!Storage.rename(upload.destPath.c_str(), bakPath.c_str())) {
+      LOG_ERR("XFER", "Failed to back up %s", upload.destPath.c_str());
+      return false;
+    }
+    backedUp = true;
   }
   if (!Storage.rename(upload.partialPath.c_str(), upload.destPath.c_str())) {
     LOG_ERR("XFER", "Failed to publish %s", upload.destPath.c_str());
+    if (backedUp && !Storage.rename(bakPath.c_str(), upload.destPath.c_str())) {
+      LOG_ERR("XFER", "Failed to restore %s", upload.destPath.c_str());
+    }
     return false;
+  }
+  if (backedUp) {
+    Storage.remove(bakPath.c_str());
   }
   BookProgress::removeFor(upload.destPath.c_str());
   return true;
+}
+
+bool UploadSession::hasSpaceForUpload(const std::string& dest, const uint64_t size) const {
+  uint64_t freeBytes = 0;
+  if (!Storage.getFreeBytes(&freeBytes)) {
+    return true;
+  }
+  uint64_t existingPart = 0;
+  {
+    HalFile part = Storage.open(xfer::partialFor(dest).c_str(), O_RDONLY);
+    if (part && !part.isDirectory()) {
+      existingPart = part.fileSize64();
+    }
+  }
+  const uint64_t needed = size > existingPart ? (size - existingPart) : 0;
+  return freeBytes >= needed + kFreeSpaceHeadroom;
 }
 
 bool UploadSession::openUpload(const std::string& dest, const uint64_t size, const uint32_t crc) {
@@ -344,11 +385,9 @@ bool UploadSession::openUpload(const std::string& dest, const uint64_t size, con
 
 void UploadSession::handleBegin() {
   server->sendHeader("Cache-Control", "no-store");
-  if (!Storage.ready()) {
-    pacer.requestRecovery();
-  }
-  if (pacer.needsBusAction()) {
-    applyPendingPacerAction();
+  if (!ensureStorageReady()) {
+    server->send(503, "application/json", "{\"error\":\"SD card unavailable\"}");
+    return;
   }
   std::string dir;
   const std::string rawDir = server->hasArg("path") ? server->arg("path") : std::string("/");
@@ -390,6 +429,11 @@ void UploadSession::handleBegin() {
   if (upload.active && upload.file && upload.destPath == dest && upload.size == size &&
       upload.crc == static_cast<uint32_t>(crc)) {
     server->send(200, "application/json", progressJson(nullptr).c_str());
+    return;
+  }
+  if (!hasSpaceForUpload(dest, size)) {
+    LOG_ERR("XFER", "Not enough space for %s (%llu bytes)", dest.c_str(), static_cast<unsigned long long>(size));
+    server->send(507, "application/json", "{\"error\":\"Not enough space on SD card\"}");
     return;
   }
   if (!openUpload(dest, size, static_cast<uint32_t>(crc))) {
@@ -440,9 +484,10 @@ void UploadSession::handleCommit() {
   }
 
   // Stream a chunked 200 JSON reply with whitespace keep-alives during verification.
-  sdlog::setDeferred(true);
-  ScopedCleanup undeferLog([] { sdlog::setDeferred(false); });
-  server->beginChunked(200, "application/json");
+  if (!server->beginChunked(200, "application/json")) {
+    closeUpload();
+    return;
+  }
 
   auto finishChunked = [&](const std::string& json) {
     server->sendChunk(json.data(), json.size());
@@ -450,6 +495,10 @@ void UploadSession::handleCommit() {
   };
 
   const VerifyResult verified = verifyPartialOnCard();
+  if (verified == VerifyResult::ClientGone) {
+    closeUpload();
+    return;
+  }
   if (verified == VerifyResult::Mismatch) {
     discardUpload();
     finishChunked("{\"ok\":false,\"error\":\"checksum mismatch\"}");
@@ -476,6 +525,7 @@ void UploadSession::handleCommit() {
     return;
   }
   Storage.remove(xfer::metaTmpFor(dest).c_str());
+  Storage.remove(xfer::metaBakFor(dest).c_str());
   Storage.remove(upload.metaPath.c_str());
   lastCommittedId = committedId;
   lastCommittedName = xfer::basenameOf(dest.c_str());
@@ -483,11 +533,14 @@ void UploadSession::handleCommit() {
   LOG_INF("XFER", "Stored %s (%llu bytes, crc=%08lx)", dest.c_str(), static_cast<unsigned long long>(bytes),
           static_cast<unsigned long>(stored));
   finishChunked(committedJson(lastCommittedName));
-  sdlog::setDeferred(false);
   if (pacer.needsSave()) {
     applyPendingPacerAction();
   }
-  sdlog::flush();
+  if (Storage.ready()) {
+    sdlog::setDeferred(false);
+    sdlog::flush();
+    sdlog::setDeferred(true);
+  }
 }
 
 void UploadSession::handleCancel() {
@@ -571,54 +624,53 @@ void UploadSession::applyPendingPacerAction() {
   }
 }
 
-void UploadSession::chunkStart() {
-  sdlog::setDeferred(true);
+bool UploadSession::chunkStart() {
   chunk = Chunk();
   chunk.started = true;
 
   if (!upload.active || !upload.file) {
     failChunk(409, "no upload in progress");
-    return;
+    return false;
   }
   uint64_t reqId = 0;
   if (!server->hasHeader("X-Up-Id") || !xfer::parseU64Strict(server->header("X-Up-Id"), &reqId) ||
       reqId == 0 || reqId > 0xFFFFFFFFull) {
     failChunk(400, "bad X-Up-Id");
-    return;
+    return false;
   }
   if (reqId != upload.id) {
     failChunk(409, "upload superseded");
-    return;
+    return false;
   }
   uint64_t offset = 0;
   if (!server->hasHeader("X-Up-Offset") || !xfer::parseU64Strict(server->header("X-Up-Offset"), &offset)) {
     failChunk(400, "bad X-Up-Offset");
-    return;
+    return false;
   }
   uint64_t declaredCrc = 0;
   if (!server->hasHeader("X-Up-Crc") || !xfer::parseU64Strict(server->header("X-Up-Crc"), &declaredCrc) ||
       declaredCrc > 0xFFFFFFFFull) {
     failChunk(400, "bad X-Up-Crc");
-    return;
+    return false;
   }
   const int64_t contentLength = server->contentLength();
   if (contentLength <= 0 || static_cast<uint64_t>(contentLength) > kMaxChunkBytes) {
     failChunk(400, "bad chunk length");
-    return;
+    return false;
   }
   const uint64_t len = static_cast<uint64_t>(contentLength);
   if (offset > upload.size || len > upload.size - offset) {
     failChunk(400, "chunk past end of file");
-    return;
+    return false;
   }
   if (offset + len <= upload.received) {
     chunk.status = 200;
     chunk.body = progressJson(nullptr);
-    return;
+    return false;
   }
   if (offset != upload.received) {
     failChunk(409, "offset mismatch");
-    return;
+    return false;
   }
   if (!upload.file.seek64(upload.received)) {
     LOG_ERR("XFER", "Seek to %llu failed", static_cast<unsigned long long>(upload.received));
@@ -627,7 +679,7 @@ void UploadSession::chunkStart() {
     upload.file.close();
     resetUpload();
     failChunk(503, "seek failed", kRecoveryRetryMs);
-    return;
+    return false;
   }
   chunk.declared = len;
   chunk.expectCrc = static_cast<uint32_t>(declaredCrc);
@@ -635,17 +687,21 @@ void UploadSession::chunkStart() {
   chunk.retries = 0;
   chunk.written = 0;
   chunk.accepting = true;
+  return true;
 }
 
-void UploadSession::chunkWrite(const uint8_t* data, const size_t len) {
-  if (!chunk.accepting || !len) {
+bool UploadSession::chunkWrite(const uint8_t* data, const size_t len) {
+  if (!chunk.accepting) {
+    return false;
+  }
+  if (!len) {
     xfer::pumpNetwork();
-    return;
+    return true;
   }
   if (chunk.written + len > chunk.declared) {
     rollbackChunk();
     failChunk(400, "body longer than declared");
-    return;
+    return false;
   }
   const WritePacer::Profile& prof = pacer.profile();
   const size_t sliceMax = prof.sliceBytes;
@@ -674,6 +730,14 @@ void UploadSession::chunkWrite(const uint8_t* data, const size_t len) {
       }
     }
     if (!wrote) {
+      uint64_t freeBytes = 0;
+      if (Storage.getFreeBytes(&freeBytes) && freeBytes < kFreeSpaceHeadroom) {
+        LOG_ERR("XFER", "SD card full at %llu (free=%llu)", static_cast<unsigned long long>(at),
+                static_cast<unsigned long long>(freeBytes));
+        rollbackChunk();
+        failChunk(507, "Not enough space on SD card");
+        return false;
+      }
       LOG_ERR("XFER", "Card write failed at %llu (level=%u/%u slice=%u)", static_cast<unsigned long long>(at),
               static_cast<unsigned>(pacer.level() + 1), static_cast<unsigned>(pacer.levelCount()),
               static_cast<unsigned>(n));
@@ -684,7 +748,7 @@ void UploadSession::chunkWrite(const uint8_t* data, const size_t len) {
         rollbackChunk();
         failChunk(503, "card write failed", pacer.needsRecovery() ? kRecoveryRetryMs : kWriteErrorRetryMs);
       }
-      return;
+      return false;
     }
     if (attemptsUsed > 0) {
       ++chunk.retries;
@@ -697,6 +761,7 @@ void UploadSession::chunkWrite(const uint8_t* data, const size_t len) {
     }
     xfer::pumpNetwork();
   }
+  return true;
 }
 
 void UploadSession::chunkEnd() {
@@ -752,14 +817,12 @@ void UploadSession::chunkAbort() {
   LOG_ERR("XFER", "Chunk aborted: %s at %llu wifi=%d rssi=%d usb=%d heap=%u", upload.destPath.c_str(),
           static_cast<unsigned long long>(upload.received), radio.status, radio.rssi, radio.usb, radio.heap);
   chunk = Chunk();
-  sdlog::setDeferred(false);
   applyPendingPacerAction();
 }
 
 void UploadSession::sendChunkResponse() {
   server->sendHeader("Cache-Control", "no-store");
   if (!chunk.started) {
-    sdlog::setDeferred(false);
     server->send(400, "application/json", progressJson("empty chunk").c_str());
     return;
   }
@@ -767,6 +830,5 @@ void UploadSession::sendChunkResponse() {
   const std::string body = chunk.status != 0 ? chunk.body : progressJson("upload failed");
   chunk = Chunk();
   server->send(status, "application/json", body.c_str());
-  sdlog::setDeferred(false);
   applyPendingPacerAction();
 }

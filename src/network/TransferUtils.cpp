@@ -179,10 +179,11 @@ bool isProtectedSegment(const char* name) {
   if (!name || name[0] == '\0') {
     return true;
   }
-  // ".part"/".part.meta"/".part.meta.tmp" are an in-progress upload. Hide them
-  // so a resume can finish the file without the partial showing up as a book.
-  return name[0] == '.' || hasSuffix(name, ".part") || hasSuffix(name, ".part.meta") ||
-         hasSuffix(name, ".part.meta.tmp") || strcmp(name, "System Volume Information") == 0;
+  // ".part"/".part.bak"/".part.meta*" are in-progress upload artifacts. Hide them
+  // so a resume can finish the file without partials showing up as books.
+  return name[0] == '.' || hasSuffix(name, ".part") || hasSuffix(name, ".part.bak") ||
+         hasSuffix(name, ".part.meta") || hasSuffix(name, ".part.meta.tmp") ||
+         hasSuffix(name, ".part.meta.bak") || strcmp(name, "System Volume Information") == 0;
 }
 
 bool isDisallowedBookExt(const char* name) {
@@ -257,12 +258,16 @@ bool normalizePath(const char* raw, std::string* out, const bool allowRoot) {
 }
 
 std::string partialFor(const std::string& dest) { return dest + ".part"; }
+std::string backupFor(const std::string& dest) { return dest + ".part.bak"; }
 std::string metaFor(const std::string& dest) { return dest + ".part.meta"; }
 std::string metaTmpFor(const std::string& dest) { return dest + ".part.meta.tmp"; }
+std::string metaBakFor(const std::string& dest) { return dest + ".part.meta.bak"; }
 
 void removeUploadArtifacts(const std::string& dest) {
   Storage.remove(metaTmpFor(dest).c_str());
+  Storage.remove(metaBakFor(dest).c_str());
   Storage.remove(metaFor(dest).c_str());
+  Storage.remove(backupFor(dest).c_str());
   Storage.remove(partialFor(dest).c_str());
 }
 
@@ -335,23 +340,79 @@ RadioSnap radioSnap() {
                    static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT))};
 }
 
-bool writeAll(const int fd, const uint8_t* data, const size_t len) {
+int readSome(const int fd, uint8_t* data, const size_t len, const uint32_t timeoutMs) {
+  if (fd < 0 || !data || len == 0) {
+    return -1;
+  }
+  const unsigned long startMs = millis();
+  for (;;) {
+    pumpNetwork();
+    const int n = recv(fd, data, len, 0);
+    if (n > 0) {
+      return n;
+    }
+    if (n == 0) {
+      return 0;
+    }
+    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (millis() - startMs >= timeoutMs) {
+        return -1;
+      }
+      continue;
+    }
+    return -1;
+  }
+}
+
+bool writeAll(const int fd, const uint8_t* data, const size_t len, const uint32_t timeoutMs) {
   if (fd < 0) {
     return false;
   }
   size_t off = 0;
+  unsigned long lastProgressMs = millis();
   while (off < len) {
-    const int n = send(fd, data + off, len - off, 0);
-    if (n <= 0) {
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
-      return false;
-    }
-    off += static_cast<size_t>(n);
     pumpNetwork();
+    const int n = send(fd, data + off, len - off, 0);
+    if (n > 0) {
+      off += static_cast<size_t>(n);
+      lastProgressMs = millis();
+      continue;
+    }
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+      if (millis() - lastProgressMs >= timeoutMs) {
+        return false;
+      }
+      continue;
+    }
+    return false;
   }
   return true;
+}
+
+void gracefulClose(const int fd, const bool drainInput) {
+  if (fd < 0) {
+    return;
+  }
+  if (drainInput) {
+    // Half-close write side first so the browser sees EOF on our error response
+    // before we discard any remaining unread request body (avoids TCP RST).
+    (void)shutdown(fd, SHUT_WR);
+    const timeval shortTv{0, 50000};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &shortTv, sizeof(shortTv));
+    uint8_t discard[256];
+    const unsigned long startMs = millis();
+    while (millis() - startMs < 500) {
+      pumpNetwork();
+      const int n = recv(fd, discard, sizeof(discard), 0);
+      if (n == 0) {
+        break;
+      }
+      if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+        break;
+      }
+    }
+  }
+  close(fd);
 }
 
 bool deleteDirContents(const char* path, const int depth) {

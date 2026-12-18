@@ -32,6 +32,8 @@ class WifiManager {
   // Configures radio for sustained HTTP transfers (no modem-sleep, reconnect
   // enabled, 15 dBm TX power to keep the shared SD rail clean).
   void prepareForTransfer();
+  // Drives rate-limited auto-reconnect attempts after transient disconnects.
+  void pollReconnect();
   bool isActive() const;
   bool isConnected() const;
   int statusCode() const;
@@ -58,6 +60,8 @@ class WifiManager {
   volatile bool connected = false;
   volatile bool connectFailed = false;
   volatile bool autoReconnect = false;
+  volatile bool reconnectPending = false;
+  volatile uint32_t lastReconnectMs = 0;
   volatile uint8_t connectRetries = 0;
   volatile uint8_t lastDisconnectReason = 0;
   volatile uint32_t ipAddr = 0;

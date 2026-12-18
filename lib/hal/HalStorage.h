@@ -20,6 +20,7 @@ class HalStorage {
   bool remount(uint32_t spiHz = 0, bool powerCycle = false);
   bool ready() const { return initialized; }
   uint32_t spiHz() const { return currentSpiHz; }
+  bool getFreeBytes(uint64_t* out);
 
   // Read up to `bufferSize - 1` bytes into `buffer`, null-terminating it.
   size_t readFileToBuffer(const char* path, char* buffer, size_t bufferSize);

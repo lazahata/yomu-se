@@ -21,6 +21,7 @@ class UploadSession {
   // Registers /api/upload/* routes and the raw chunk handler on `server`.
   bool attach(HttpServer& server);
   void stop();
+  bool ensureStorageReady();
 
   bool conflictsWith(const std::string& normPath) const;
 
@@ -61,8 +62,8 @@ class UploadSession {
   void handleCommit();
   void handleCancel();
 
-  void chunkStart();
-  void chunkWrite(const uint8_t* data, size_t len);
+  bool chunkStart();
+  bool chunkWrite(const uint8_t* data, size_t len);
   void chunkEnd();
   void chunkAbort();
   void sendChunkResponse();
@@ -72,9 +73,10 @@ class UploadSession {
   void applyPendingPacerAction();
 
   bool parseOptionalUploadId(uint32_t& idOut) const;
+  bool hasSpaceForUpload(const std::string& dest, uint64_t size) const;
   std::string progressJson(const char* error, uint32_t retryMs = 0) const;
 
-  enum class VerifyResult : uint8_t { Ok, Mismatch, IoError };
+  enum class VerifyResult : uint8_t { Ok, Mismatch, IoError, ClientGone };
   VerifyResult verifyPartialOnCard();
 
   bool reopenPartial(uint64_t atOffset);

@@ -33,11 +33,11 @@ class FileTransferServer {
   void handleRoot() const;
   void handleStatus() const;
   void handleTime();
-  void handleFileList() const;
-  void handleDownload() const;
-  void handleMkdir() const;
-  void handleRename() const;
-  void handleMove() const;
-  void handleDelete() const;
+  void handleFileList();
+  void handleDownload();
+  void handleMkdir();
+  void handleRename();
+  void handleMove();
+  void handleDelete();
   void handleNotFound() const;
 };
